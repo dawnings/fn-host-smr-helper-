@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 from scan import scan
 from native_registry import rebuild
+from release_empty_vg import release_empty_vg
+from force_initialize import initialize as force_initialize
 from zoned_status import mappings, reclaim
 from port_identify import identify, ports
 
@@ -32,6 +34,8 @@ REGISTRY_ROUTES = {"/api/native-registry", "/app/smr-manager/api/native-registry
 ASSOCIATION_ROUTES = {"/api/association-enable", "/app/smr-manager/api/association-enable"}
 PORT_ROUTES = {"/api/port-identify", "/app/smr-manager/api/port-identify"}
 USB_ROUTES = {"/api/usb-scan", "/app/smr-manager/api/usb-scan"}
+RELEASE_ROUTES = {"/api/release-empty-vg", "/app/smr-manager/api/release-empty-vg"}
+INITIALIZE_ROUTES = {"/api/initialize-selected", "/app/smr-manager/api/initialize-selected"}
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -81,6 +85,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in ASSOCIATION_ROUTES:
             self.enable_association(path)
+            return
+        if path in RELEASE_ROUTES:
+            self.release_empty_mapping(path)
+            return
+        if path in INITIALIZE_ROUTES:
+            self.initialize_selected(path)
             return
         if path in PORT_ROUTES | REGISTRY_ROUTES | ZONED_ROUTES:
             self.port_identify(path)
@@ -181,6 +191,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command not in {"GET", "POST"}:
             self.send_error(405)
             return
+        if self.command == "POST" and path in REGISTRY_ROUTES:
+            # Starting dm-zoned targets and waiting for LVM/Btrfs probing can
+            # legitimately take over the generic request timeout.
+            self.connection.settimeout(180)
         try:
             with self.server.backend.lock:
                 state = self.backend_state(path)
@@ -201,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path in ZONED_ROUTES:
                     data = {"disks": mappings(self.server.var)}
                 elif path in REGISTRY_ROUTES:
-                    data = {"records": rebuild(self.server.var)}
+                    data = {"records": rebuild(self.server.var, root=self.server.root)}
                 else:
                     data = {"ports": ports(self.server.sysfs)}
             else:
@@ -233,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         if (state.get("job") or {}).get("status") == "running":
                             raise ValueError("有磁盘任务正在运行，请等待完成。")
-                        records = rebuild(self.server.var, expected)
+                        records = rebuild(self.server.var, expected, root=self.server.root)
                         try:
                             self.server.backend.reload()
                             saved = (self.backend_state(path).get("config") or {}).get("disks", [])
@@ -249,6 +263,98 @@ class Handler(BaseHTTPRequestHandler):
             print(f"Port identification: {error}", flush=True)
             status, data = 409, {"error": str(error)}
         body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def release_empty_mapping(self, path):
+        if self.command != "POST":
+            self.send_error(405)
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                raise ValueError("请求长度无效。")
+            length = int(lengths[0])
+            if not 0 < length <= 1024:
+                raise ValueError("请求长度无效。")
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效。")
+            with self.server.backend.lock:
+                state = self.backend_state(path)
+                token = state.get("csrf")
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not isinstance(token, str) or not token or not hmac.compare_digest(
+                        token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+                if (state.get("job") or {}).get("status") == "running":
+                    raise ValueError("有磁盘任务正在运行，请等待完成。")
+                message = release_empty_vg(self.server.var, payload.get("serial"))
+            data = {"handled": message is not None, "message": message or ""}
+            status = 200
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, http.client.HTTPException) as error:
+            status, data = 409, {"error": str(error)}
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def initialize_selected(self, path):
+        if self.command != "POST":
+            self.send_error(405)
+            return
+        # Formatting can take much longer than the normal API read timeout.
+        self.connection.settimeout(3600)
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                raise ValueError("请求长度无效。")
+            length = int(lengths[0])
+            if not 0 < length <= 4096:
+                raise ValueError("请求长度无效。")
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效。")
+            with self.server.backend.lock:
+                state = self.backend_state(path)
+                token = state.get("csrf")
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not isinstance(token, str) or not token or not hmac.compare_digest(
+                        token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+                result = force_initialize(
+                    self.server.var, self.server.root,
+                    payload.get("serial"), payload.get("device"),
+                    payload.get("model") or "Host-SMR", payload.get("mode"),
+                    payload.get("confirm"),
+                )
+                reload_error = ""
+                try:
+                    self.server.backend.reload()
+                except (RuntimeError, OSError) as error:
+                    reload_error = str(error)
+                if reload_error:
+                    result["message"] += f"（后端刷新失败：{reload_error}）"
+            status, data = 200, result
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                http.client.HTTPException) as error:
+            status, data = 409, {"error": str(error)}
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

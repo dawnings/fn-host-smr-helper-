@@ -1,5 +1,5 @@
 'use strict';
-const $=s=>document.querySelector(s), base=location.pathname.replace(/\/?$/,'/'), state={data:null,disk:null,busy:false};
+const $=s=>document.querySelector(s), base=location.pathname.replace(/\/?$/,'/'), state={data:null,disk:null,busy:false,registryBusy:false};
 const services=[['identify','自动识别','开机执行识别，已识别的硬盘直接跳过。主要用于解决硬盘经 ASM SATA 控制器后无法自动识别的问题。'],['mapping','自动映射与挂载','恢复已管理硬盘的映射，挂载外置空间；原生空间交由飞牛挂载。'],['association','飞牛硬盘归属','让飞牛把已初始化的原生 SMR 空间归属到对应存储空间，硬盘页不再显示“未使用”。开启时会重启飞牛管理服务 trim_main。']];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const size=n=>Number(n)?(Number(n)/1099511627776).toFixed(2)+' TB':'—';
@@ -11,10 +11,9 @@ async function refresh(force=false){try{const r=await fetch(base+'api/state');if
 // 每个区块单独渲染：某一块出错只在提示条报告，不让整页空白。
 function render(){const d=state.data,problems=[];state.busy=d.job?.status==='running';
  for(const [name,fn] of [['版本',renderVersion],['依赖',renderDependencies],['服务',renderServices],['控制器',renderControllers],['硬盘',renderDisks],['操作',renderJob]]){try{fn(d)}catch(e){problems.push(`${name}区块显示失败：${e.message}`)}}
- const pending=(d.journal||[]).filter(j=>j.needs_attention).map(j=>j.summary);
- const messages=[...problems,...pending,...(d.warnings||[]),d.error,d.job?.status==='failed'?d.job.output:''].filter(Boolean);
- notice(messages.join('\n'),messages.length>0)}
-function renderVersion(d){$('#version').textContent='0.1.14 测试版'+(d.version?' · SATA 后端 '+d.version:'')}
+ const messages=[...problems,...(d.warnings||[]),d.error,d.job?.status==='failed'?d.job.output:''].filter(Boolean);
+ if(!state.busy&&!state.registryBusy)notice(messages.join('\n'),messages.length>0)}
+function renderVersion(d){$('#version').textContent='0.1.19 修复版'+(d.version?' · SATA 后端 '+d.version:'')}
 function renderDependencies(d){const note=$('#deps-note'),text=$('#deps-text');if(!note||!text)return;const dep=d.dependencies;if(!dep){note.hidden=true;return}const missing=(dep.items||[]).filter(i=>!i.ok);if(!missing.length){note.hidden=true;return}const lines=missing.map(i=>{const cat=i.category==='hard'?'必须':'兼容';return `${cat}：${i.name}${i.suggestion?'（建议：'+i.suggestion+'）':''}`});text.textContent=(dep.compat_ok?'':'兼容识别不可用；')+'依赖缺失：'+lines.join('；');note.hidden=false;note.classList.toggle('error',!dep.hard_ok)}
 function renderServices(d){const on=d.services||d.config?.services||{};const list=services.filter(([id])=>id!=='association'||d.association_supported!==false);$('#service-list').innerHTML=list.map(([id,title,desc])=>`<div class="row"><div class="row-info"><div class="row-title">${title}</div><div class="row-desc">${desc}</div></div><span class="caption">${on[id]?'已注册':'未注册'}</span><button class="switch" role="switch" aria-label="${title}" aria-checked="${!!on[id]}" data-service="${id}" ${state.busy?'disabled':''}></button></div>`).join('');
  $('#service-list').querySelectorAll('[data-service]').forEach(b=>b.onclick=()=>{
@@ -85,14 +84,6 @@ function renderDisks(d){const disks=d.disks||[], managed=d.config?.disks||[];$('
  $('#identify').disabled=state.busy}
 function renderJob(d){if(!d.job)return;$('#job-state').textContent=({running:'执行中',done:'完成',failed:'失败'})[d.job.status]||'';$('#job-output').textContent=d.job.output||'正在执行…'}
 async function act(q){if(state.busy)return;state.busy=true;notice('');const label=actionLabel(q);noticeBusy(`${label}：正在执行…（构建/更新 initramfs 时可能需要 1-2 分钟，请勿关闭页面）`);try{const r=await fetch(base+'api/action',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':state.data.csrf},body:JSON.stringify(q)});if(!r.ok)throw Error(await r.text());await r.json();$('#activity').open=true;const started=Date.now();let job=null;while(Date.now()-started<300000){await new Promise(res=>setTimeout(res,1200));let st=null;try{st=await (await fetch(base+'api/state')).json()}catch(e){}if(st){state.data=st;const j=st.job;if(j&&j.status!=='running'){job=j;break}}noticeBusy(`${label}：执行中… ${Math.round((Date.now()-started)/1000)} 秒`)}if(!job)throw Error(`${label}超时，请刷新页面查看结果`);state.busy=false;await refresh(true);$('#notice').classList.remove('busy');if(job.status==='failed')notice(job.output||`${label}失败`,true);else notice(`${label}完成${job.output?'：'+job.output:''}`)}catch(e){state.busy=false;$('#notice').classList.remove('busy');notice(e.message,true);try{render()}catch(_){}}}
-function canRequestFormat(disk, mode, mounted, appBusy){
- if(mounted||appBusy)return false;
- if(mode==='native'){
-  // The original backend rechecks fnOS ownership before any destructive action.
-  return disk.managed?.mode==='native'&&disk.mapping_active===false&&disk.vg_active!==true;
- }
- return !disk.busy;
-}
 function manage(d){
  state.disk=d;
  $('#disk-title').textContent='硬盘管理';
@@ -118,7 +109,9 @@ function manage(d){
   if(!mapped||(mode==='native'&&!vgActive)) actions.push({act:'activate',label:'恢复映射'});
   if(mapped) actions.push({act:'release',label:'解除映射',disabled:mounted,reason:mounted?(mode==='native'?'请先在飞牛中卸载':'请先卸载'):''});
  }
- const formatDisabled=!canRequestFormat(d,mode,mounted,state.busy);
+ // Keep initialization available for a mounted/managed disk; the user has to
+ // confirm the full serial in the dialog and the backend owns the final checks.
+ const formatDisabled=state.busy;
  $('#disk-actions').innerHTML=actions.map(a=>`<button data-act="${a.act}" class="${a.primary?'primary':''}" ${(state.busy||a.disabled)?'disabled':''} title="${esc(a.reason||'')}">${a.label}</button>`).join('')+
   `<button data-format="external" ${formatDisabled?'disabled':''}>格式化为外置盘</button><button data-format="native" ${formatDisabled?'disabled':''}>格式化为飞牛原生</button>`;
 
@@ -126,22 +119,31 @@ function manage(d){
  if(hint){
   let text='';
   if(mode==='native'){
-   if(mounted) text='已在飞牛中挂载。如需重新格式化，请先到飞牛「存储空间管理」删除对应空间，再解除映射。';
-   else if(mapped||vgActive) text='飞牛原生空间仍有活动映射。若要重新格式化，请先在飞牛删除对应空间，再解除映射。';
-   else if(formatDisabled) text='该盘有飞牛原生记录，但应用无法确认已安全解除映射。请先核对存储空间和登记状态。';
-   else text='映射已解除。若要保留数据，请选择「恢复映射」。若要重新格式化，请先确认飞牛「存储空间管理」中已删除对应空间，后端会再次检查。';
+   if(mounted) text='该空间当前已在飞牛中挂载。格式化会清空整块盘并中断对此空间的访问。';
+   else if(mapped||vgActive) text='该盘当前仍有活动映射。格式化会清空整块盘并解除旧映射。';
+   else text='格式化会清空整块盘。若要保留数据，请选择「恢复映射」。';
   }
-  else if(m&&mounted) text='已挂载，可以直接使用。若要格式化，请先点“卸载”；格式化会清空整块盘并自动解除映射。';
+  else if(m&&mounted) text='已挂载，可以直接使用。格式化会清空整块盘并中断对此空间的访问。';
   else if(m&&mapped) text='映射已激活但未挂载。点“挂载使用”即可访问；也可以直接格式化，但会清空整块盘。';
   else if(m) text='映射未激活。点“恢复映射”后可继续使用；格式化会清空整块盘。';
-  else if(d.busy||d.format!=='unmapped') text='磁盘已使用或格式尚未确认。如有现存飞牛空间，请先在服务页检查「重建登记」。';
+  else if(d.busy||d.format!=='unmapped') text='当前格式或占用情况未知。格式化会清空整块盘，请确认序列号后继续。';
   else text='尚未格式化。选“格式化为外置盘”由本应用挂载到 /vol00；选“格式化为飞牛原生”后到飞牛「存储空间管理」挂载并处理权限。';
   hint.textContent=text;
   hint.hidden=false;
  }
 
  $('#disk-actions').querySelectorAll('[data-act]').forEach(b=>b.onclick=async()=>{
-  if(b.dataset.act==='release'&&!(await askConfirm('解除映射后，盘上的数据还在，但需要重新识别/恢复映射才能访问。确定解除？','解除映射')))return;
+  if(b.dataset.act==='release'){
+   if(!(await askConfirm('解除映射后，盘上的数据还在，但需要重新识别/恢复映射才能访问。确定解除？','解除映射')))return;
+   $('#manage').close();
+   try{
+    const response=await fetch(base+'api/release-empty-vg',{method:'POST',headers:{'Content-Type':'application/json',
+     'X-CSRF-Token':state.data.csrf},body:JSON.stringify({serial:d.serial})});
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok)throw Error(result.error||`解除映射失败（HTTP ${response.status}）`);
+    if(result.handled){await refresh(true);notice(result.message||'已解除空卷组映射。');return}
+   }catch(error){notice(error.message,true);return}
+  }
   $('#manage').close();
   act({action:b.dataset.act,serial:d.serial});
  });
@@ -174,12 +176,15 @@ $('#rebuild-registry').onclick=async()=>{
   const {records}=await portRequest({cache:'no-store'},'native-registry');
   if(!records.length){notice('没有发现可安全补回的飞牛原生登记。');return}
   const names=records.map(d=>d.serial+' · '+d.dm).join('、');
-  if(!await askConfirm('将补回以下原生存储登记：'+names+'。此操作只修改应用配置。','重建登记'))return;
+  if(!await askConfirm('将检查以下硬盘现存的 dm-zoned 元数据；未启动的映射会重新启动，再识别飞牛原生 LVM/Btrfs 并补回登记。不会格式化或初始化硬盘：'+names+'。','恢复映射并重建登记'))return;
+  state.registryBusy=true;
+  noticeBusy('正在恢复映射并等待飞牛识别原生 LVM/Btrfs…');
   const result=await portRequest({method:'POST',headers:{'Content-Type':'application/json',
    'X-CSRF-Token':state.data.csrf},body:JSON.stringify({records})},'native-registry');
+  state.registryBusy=false;
   await refresh(true);
   notice(`已重建 ${result.records.length} 条飞牛原生登记。`);
- }catch(error){notice(error.message,true)}
+ }catch(error){state.registryBusy=false;notice(error.message,true)}
  finally{button.disabled=false}
 };
 
@@ -224,7 +229,22 @@ $('#port-identify-form').onsubmit=async event=>{
 $('#port-cancel').onclick=()=>$('#port-identify').close();
 
 $('#refresh').onclick=async()=>{await refresh(true);await refreshZoned()};$('#identify').onclick=()=>act({action:'identify'});$('#identify-force').onclick=openPortIdentify;$('#about').onclick=()=>$('#help').showModal();$('#init-cancel').onclick=()=>$('#initialize').close();$('#init-mode').onchange=()=>{$('#init-submit').textContent=$('#init-mode').value==='native'?'清空并格式化为飞牛原生':'清空并格式化为外置盘'};$('#init-confirm').oninput=()=>$('#init-submit').disabled=$('#init-confirm').value!==state.disk?.serial;
-$('#init-form').onsubmit=e=>{e.preventDefault();if($('#init-confirm').value!==state.disk.serial)return;$('#initialize').close();act({action:'initialize',serial:state.disk.serial,mode:$('#init-mode').value,confirm:$('#init-confirm').value})};
+$('#init-form').onsubmit=async e=>{
+ e.preventDefault();
+ if(!state.disk||$('#init-confirm').value!==state.disk.serial||state.busy)return;
+ const disk=state.disk,button=$('#init-submit');
+ button.disabled=true;$('#initialize').close();state.busy=true;
+ noticeBusy(`正在重建 ${disk.serial} 的存储…`);
+ try{
+  const response=await fetch(base+'api/initialize-selected',{method:'POST',headers:{'Content-Type':'application/json',
+   'X-CSRF-Token':state.data.csrf},body:JSON.stringify({serial:disk.serial,device:disk.name,model:disk.model,
+    mode:$('#init-mode').value,confirm:$('#init-confirm').value})});
+  const result=await response.json().catch(()=>({}));
+  if(!response.ok)throw Error(result.error||`格式化失败（HTTP ${response.status}）`);
+  await refresh(true);$('#notice').classList.remove('busy');notice(result.message||'初始化完成。');
+ }catch(error){$('#notice').classList.remove('busy');notice(error.message,true);await refresh(true)}
+ finally{state.busy=false;button.disabled=$('#init-confirm').value!==disk.serial;try{render()}catch(_){}}
+};
 refresh().then(refreshZoned);setInterval(refresh,4000);
 
 document.querySelectorAll('[data-ask-cancel]').forEach(b=>b.onclick=()=>{if(state.ask){state.ask(false);state.ask=null}$('#ask').close()});

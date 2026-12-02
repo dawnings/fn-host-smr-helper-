@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 
 SERIAL = re.compile(r"[A-Za-z0-9_-]+")
@@ -41,17 +42,56 @@ def candidates(tree, by_id):
                                       for key in ("serial", "dm", "vg", "uuid"))]
 
 
-def missing_records(config):
-    tree = json.loads(subprocess.check_output([
+def block_tree():
+    return json.loads(subprocess.check_output([
         "lsblk", "-J", "-o", "NAME,TYPE,FSTYPE,UUID,SERIAL,ZONED",
     ], timeout=10))["blockdevices"]
-    current = config["disks"]
-    return [record for record in candidates(tree, Path("/dev/disk/by-id"))
-            if not any(any(d.get(key) == record[key] for key in ("serial", "id", "dm", "vg", "uuid"))
-                       for d in current)]
 
 
-def rebuild(var, expected=None):
+def _already_registered(config, record):
+    return any(any(d.get(key) == record.get(key)
+                   for key in ("serial", "id", "dm", "vg", "uuid"))
+               for d in config["disks"])
+
+
+def missing_records(config, root=None):
+    tree = block_tree()
+    by_id = Path("/dev/disk/by-id")
+    missing = [record for record in candidates(tree, by_id)
+               if not _already_registered(config, record)]
+    if root is None:
+        return missing
+
+    # If the mapping is inactive, an empty lsblk tree does not mean the disk is
+    # blank. dmzadm --check reads the on-disk dm-zoned metadata without starting
+    # or changing the mapping. Include these as preview-only recovery targets.
+    known = {record["serial"] for record in missing}
+    for disk in tree:
+        serial, name = disk.get("serial"), disk.get("name")
+        if (disk.get("type") != "disk" or disk.get("zoned") != "host-managed"
+                or not isinstance(serial, str) or not SERIAL.fullmatch(serial)
+                or serial in known or not isinstance(name, str)):
+            continue
+        dm = f"SMR_{serial}"
+        active = any(node.get("name") == dm and node.get("type") == "dmz"
+                     for node in disk.get("children", []))
+        ids = [path for path in by_id.glob(f"ata-*_{serial}")
+               if path.is_symlink() and path.resolve().name == name]
+        if len(ids) != 1:
+            continue
+        if not active:
+            check = subprocess.run([str(Path(root) / "compat" / "dmzadm"),
+                                    "--check", str(ids[0])], capture_output=True,
+                                   text=True, timeout=300)
+            if check.returncode:
+                continue
+        missing.append({"serial": serial, "id": str(ids[0]), "dm": dm,
+                        "device": name, "mode": "native", "needs_start": not active})
+        known.add(serial)
+    return missing
+
+
+def rebuild(var, expected=None, root=None):
     config_path = var / "config.json"
     with open("/run/smr-manager.lock", "a") as lock:
         try:
@@ -68,12 +108,55 @@ def rebuild(var, expected=None):
             existed = False
         if config.get("schema_version") != 1 or not isinstance(config.get("disks"), list):
             raise ValueError("应用配置版本不支持重建登记。")
-        records = missing_records(config)
+        records = missing_records(config, root)
         if expected is None:
             return records
-        if expected != records or not records:
+        expected_keys = {(item.get("serial"), item.get("id"), item.get("dm"))
+                         for item in expected if isinstance(item, dict)}
+        current_keys = {(item.get("serial"), item.get("id"), item.get("dm"))
+                        for item in records}
+        if (len(expected_keys) != len(expected) or expected_keys != current_keys
+                or not records):
             raise ValueError("磁盘状态或登记已变化，请重新预览。")
-        config["disks"].extend(records)
+        recovered = []
+        pending = [record for record in records if "needs_start" in record]
+        if pending:
+            if root is None:
+                raise ValueError("缺少 dm-zoned 恢复工具路径。")
+            dmzadm = str(Path(root) / "compat" / "dmzadm")
+            for record in pending:
+                if record["needs_start"]:
+                    subprocess.run([dmzadm, "--start", record["id"]], check=True,
+                                   capture_output=True, text=True, timeout=300)
+            subprocess.run(["udevadm", "settle", "--timeout=30"], check=False,
+                           capture_output=True, text=True, timeout=35)
+            # dm-zoned creation, LVM discovery/activation and filesystem probing
+            # are asynchronous. Avoid a false failure on the first lsblk snapshot.
+            deadline = time.monotonic() + 90
+            while True:
+                active = candidates(block_tree(), Path("/dev/disk/by-id"))
+                found = []
+                missing = []
+                for pending_record in pending:
+                    matches = [record for record in active
+                               if record["serial"] == pending_record["serial"]
+                               and record["dm"] == pending_record["dm"]]
+                    if len(matches) == 1:
+                        found.append(matches[0])
+                    else:
+                        missing.append(pending_record["serial"])
+                if not missing:
+                    recovered.extend(found)
+                    break
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        "映射已启动，等待 LVM/Btrfs 识别超时：" + "、".join(missing)
+                        + "。映射保持活动，可稍后再次重建登记。")
+                time.sleep(1)
+        pending_serials = {record["serial"] for record in pending}
+        recovered.extend(record for record in records
+                         if record["serial"] not in pending_serials)
+        config["disks"].extend(recovered)
         with tempfile.NamedTemporaryFile(mode="w", prefix=".registry-", dir=var, delete=False) as f:
             temporary = Path(f.name)
             try:
@@ -87,4 +170,4 @@ def rebuild(var, expected=None):
                 temporary.replace(config_path)
             finally:
                 temporary.unlink(missing_ok=True)
-        return records
+        return recovered
