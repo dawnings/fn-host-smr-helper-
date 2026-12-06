@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.1.30';
+  const PACKAGE_VERSION = '0.1.31';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -45,9 +45,12 @@
   // 显示和管理；重启后由开机服务重建 dm 映射。它既不是 /vol00 外置卷，也不是
   // 后端管理的 dm-zoned + LVM 卷，所以单独一个 family。
   const FNOS_XFS = 'fnos-xfs';
+  const FNOS_F2FS = 'fnos-f2fs';
+  /* 飞牛存储空间：由飞牛「存储空间管理」接管，挂载点在 /vol<N>。 */
+  const FNOS_MODES = [FNOS_XFS, FNOS_F2FS];
 
   // 卡片顺序：推荐项排在最前，native 与 fnos-xfs 作为飞牛侧选项放最后。
-  const FORMAT_MODE_ORDER = ['xfs-zoned', 'f2fs-zoned', 'btrfs-zoned', 'zonefs', 'native', 'fnos-xfs'];
+  const FORMAT_MODE_ORDER = ['xfs-zoned', 'f2fs-zoned', 'btrfs-zoned', 'zonefs', 'native', 'fnos-xfs', 'fnos-f2fs'];
   const DEFAULT_FORMAT_MODE = 'xfs-zoned';
 
   // 提交按钮上的短名字，完整 label 会把按钮撑太宽。
@@ -57,7 +60,8 @@
     zonefs: 'zonefs',
     'xfs-zoned': 'XFS',
     'f2fs-zoned': 'F2FS',
-    'fnos-xfs': '飞牛 XFS'
+    'fnos-xfs': '飞牛 XFS',
+    'fnos-f2fs': '飞牛 F2FS'
   };
 
   const MODE_LABELS = {
@@ -67,14 +71,16 @@
     zonefs: 'zonefs',
     'xfs-zoned': 'XFS（zoned）',
     'f2fs-zoned': 'F2FS（zoned）',
-    'fnos-xfs': '飞牛原生空间（XFS）'
+    'fnos-xfs': '飞牛原生空间（XFS）',
+    'fnos-f2fs': '飞牛原生空间（F2FS）'
   };
 
   const FILESYSTEM_LABELS = {
     native: 'Btrfs', external: 'Btrfs', 'btrfs-zoned': 'Btrfs（zoned）',
     zonefs: 'zonefs', 'xfs-zoned': 'XFS（zoned）',
     'f2fs-zoned': 'F2FS（zoned）',
-    'fnos-xfs': 'XFS'
+    'fnos-xfs': 'XFS',
+    'fnos-f2fs': 'F2FS'
   };
 
   /* 唯一的主操作/操作集合定义。family 只描述能力，不再依赖后端 managed 标志。 */
@@ -492,7 +498,7 @@
 
   /* dm-linear + XFS 的飞牛存储空间：挂载点在 /vol<id>，不是 /vol00 外置卷。 */
   function isFnosMode(mode) {
-    return mode === FNOS_XFS;
+    return FNOS_MODES.indexOf(mode) >= 0;
   }
 
   function isExternalMode(mode) {
@@ -508,7 +514,9 @@
   }
 
   function fileSystemLabel(mode) {
-    return FILESYSTEM_LABELS[mode] || '未确定';
+    // 表里没有就把模式名原样显示出来。宁可看到一个陌生的模式名，也不要
+    // 显示"未确定"——那会让人以为盘的状态没读到，实际只是标签没登记。
+    return FILESYSTEM_LABELS[mode] || (mode ? String(mode) : '未确定');
   }
 
   /* 裸 zoned 记录优先：config.json 不认识它，disk.managed 也不代表它不存在。 */
@@ -518,6 +526,13 @@
     if (record && isKnownMode(record.mode)) return record.mode;
     if (isKnownMode(disk.mode)) return disk.mode;
     if (isKnownMode(disk.format)) return disk.format;
+    /* 兜底：后端报了一个本页还不认识的模式（新增模式忘了同步标签表时就会
+       这样）。原样返回，让界面显示真实模式名，而不是"未确定"——后者看起来
+       像状态读取失败，实际只是缺一条标签映射。 */
+    if (volume && volume.mode) return String(volume.mode);
+    if (record && record.mode) return String(record.mode);
+    if (disk.managed && disk.managed.mode) return String(disk.managed.mode);
+    if (disk.mode) return String(disk.mode);
     return '';
   }
 
