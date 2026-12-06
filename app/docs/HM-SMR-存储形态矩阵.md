@@ -71,7 +71,7 @@
 |---|---|---|---|
 | 飞牛空间（BTRFS） | ✔ 内核原生 | ✔ qgroups | 飞牛的 trimacl 内核补丁就是给 btrfs/ext4 写的 |
 | 飞牛空间（XFS） | ✔ 经兼容层映射 | ⚠ 能设 ID，限额不生效 | 内核：`XFS (dm-4): Cannot turn on quotas for realtime filesystem`；`xfs_info` 显示 `zoned=1`，区带盘即 realtime device |
-| 飞牛空间（F2FS） | ✔ 经兼容层映射 | ✔ 需 mkfs 开特性 | 不开 `project_quota` 时 `chattr -p` 返回 EOPNOTSUPP |
+| 飞牛空间（F2FS） | ✔ 经兼容层映射 | ⚠ 文件系统支持，飞牛不认 | 需 mkfs 开 `project_quota`（否则 `chattr -p` 直接 EOPNOTSUPP）；开了之后内核侧 `/sys/fs/f2fs/<dev>/features` 能看到 `projquota quota_ino`，但飞牛界面仍判不可用 |
 | 外置（XFS/F2FS/Btrfs/zonefs） | — | — | 挂 `/vol00`，不参与飞牛权限体系 |
 
 ### f2fs 的 project_quota 特性（重要）
@@ -94,6 +94,24 @@ getfattr -d -m - /volN/1000          # 应看到 user.smr_trim_acl
 getfattr -d -m - /volN/@team         # 应看到 trusted.trim_team_id + user.smr_trim_acl
 chattr -p 1000 /volN/1000            # rc=0
 ```
+
+### 配额（容量限额）：两种 SMR 空间都用不了
+
+这是**实测结论**，不是配置问题：
+
+| 层 | XFS（zoned） | F2FS |
+|---|---|---|
+| 内核/文件系统 | ✗ 直接拒绝 | ✓ 已启用 |
+| 依据 | `Cannot turn on quotas for realtime filesystem` | `/sys/fs/f2fs/dm-N/features = blkzoned, extra_attr, projquota, quota_ino, pin_file` |
+| 飞牛层 | ✗ 无代码路径 | ✗ 无代码路径 |
+
+飞牛的配额实现只覆盖它自己的两种文件系统：btrfs 走 qgroups、ext4 走 prjquota。
+它按文件系统类型分支，**没有 XFS / F2FS 的路径**，所以界面上判定为不可用。
+
+> 注意：数据库里 `storage` / `user_storage` 两张表是云存储（115 Open、WebDAV）
+> 用的，与本地空间配额无关 —— 本地配额完全靠文件系统实现。
+
+**结论**：要按用户限容量，只能用飞牛空间（BTRFS）。
 
 ### XFS 的配额限制（内核硬限制）
 

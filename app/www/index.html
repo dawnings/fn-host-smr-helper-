@@ -209,11 +209,12 @@
       <tr><th>格式</th><th>trimacl 权限</th><th>project ID 配额</th><th>说明</th></tr>
       <tr><td>飞牛空间（BTRFS）</td><td>✔ 内核原生</td><td>✔ qgroups</td><td>飞牛本来就是给 btrfs 和 ext4 做的，这条完全原生，最稳</td></tr>
       <tr><td>飞牛空间（XFS）</td><td>✔ 经兼容层映射</td><td>⚠ 能设 ID，<b>限额不生效</b></td><td>区带盘被内核当作 realtime device，XFS 拒绝在 RT 上启用配额；内核日志会写 Cannot turn on quotas for realtime filesystem</td></tr>
-      <tr><td>飞牛空间（F2FS）</td><td>✔ 经兼容层映射</td><td>✔ 但要 mkfs 时开 project_quota</td><td>本应用会自动带 -O extra_attr,project_quota</td></tr>
+      <tr><td>飞牛空间（F2FS）</td><td>✔ 经兼容层映射</td><td>⚠ 文件系统支持，飞牛不认</td><td>本应用会自动带 -O extra_attr,project_quota 并挂 prjquota，内核侧 projquota / quota_ino 都已启用；但飞牛的配额功能是<b>按文件系统类型分支</b>的（btrfs 用 qgroups、ext4 用 prjquota），它没有 XFS / F2FS 的代码路径，所以界面上仍显示不可用</td></tr>
       <tr><td>外置（XFS / F2FS / Btrfs / zonefs）</td><td>—</td><td>—</td><td>挂在 /vol00，不进飞牛「存储空间管理」，不参与它的权限体系</td></tr>
     </table>
     <p><b>f2fs 的坑</b>：如果文件系统不是用本应用建的（比如手动 mkfs.f2fs 没带 <span class="mono">-O extra_attr,project_quota</span>），飞牛设 project ID 会直接失败，日志里是 <span class="mono">chattr: Operation not supported while setting project</span>，后果是<b>用户目录建不出来、团队目录建不出来、应用用不了目录</b>。这个特性只能在 mkfs 时决定，事后补不了，卷建错了只能重新格式化。</p>
-    <p><b>XFS 的坑</b>：区带模式的 XFS 不支持配额记账（内核硬限制，不是我们能绕过的）。权限位和 project ID 都能写，飞牛建目录也正常，但设的容量限额不会真正生效。要限额就必须用 btrfs。</p>
+    <p><b>XFS 的坑</b>：区带模式的 XFS 不支持配额记账（内核硬限制，不是我们能绕过的，日志写 <span class="mono">Cannot turn on quotas for realtime filesystem</span>）。权限位和 project ID 都能写，飞牛建目录也正常，但设的容量限额不会真正生效。</p>
+    <p><b>配额（容量限额）在两种 SMR 空间上目前都用不了</b>，原因不在这个应用：飞牛的配额实现只覆盖它自己的两种文件系统 —— btrfs 走 qgroups、ext4 走 prjquota，没有 XFS / F2FS 的代码路径。f2fs 这边我们已经在文件系统层把 project_quota 打开（内核 <span class="mono">/sys/fs/f2fs/&lt;dev&gt;/features</span> 里能看到 projquota、quota_ino），但飞牛界面仍然判定为不可用。所以：<b>要按用户限容量，只能用飞牛空间（BTRFS）</b>。</p>
 
     <h3>我推荐怎么用</h3>
     <p><b>新建盘就上「飞牛空间（XFS）」</b> —— 写读都在 230+ MiB/s、写放大 1.00×、删除完全回收，是七种里唯一三项全优的；而且只有 /vol&lt;N&gt; 才能被飞牛 App 和共享识别。<br>
