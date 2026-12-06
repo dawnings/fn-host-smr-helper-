@@ -551,6 +551,9 @@ DM_NAME_RE = re.compile(r"^trim_[0-9a-f_]+-0$")
 # extra_attr 用来存 project ID 需要的扩展属性，两者要一起开。
 F2FS_FEATURES = "extra_attr,project_quota"
 
+# 模式到内核文件系统的映射。需要显式 -t 的地方用它，避免把模式名当成 fstype。
+FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs"}
+
 FNOS_MOUNT_OPTIONS = {
     FNOS_XFS: "prjquota,max_open_zones=128",
     FNOS_F2FS: "mode=lfs,prjquota",
@@ -1417,7 +1420,12 @@ def _mount_fnos_locked(var, serial, entry, action):
             if not os.path.exists(mapper):
                 raise RuntimeError("dmsetup create 已返回，但 {} 不存在。".format(mapper))
         Path(mountpoint).mkdir(mode=0o755, parents=True, exist_ok=True)
-        result = run(["mount", "-o", FNOS_MOUNT_OPTIONS, mapper, mountpoint],
+        # FNOS_MOUNT_OPTIONS 是按模式分的 dict，早先这里直接把整个 dict 当选项
+        # 字符串传给了 mount，导致「恢复映射」必然失败。按记录里的模式取对应选项。
+        mode = entry.get("mode") or FNOS_XFS
+        result = run(["mount", "-t", FNOS_FSTYPES.get(mode, "xfs"),
+                      "-o", FNOS_MOUNT_OPTIONS.get(mode, "prjquota"),
+                      mapper, mountpoint],
                      check=False)
         if result.returncode:
             raise RuntimeError("挂载失败：{}".format(

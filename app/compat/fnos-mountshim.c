@@ -14,7 +14,7 @@
  * What it rewrites
  * ----------------
  *   mount -t btrfs /dev/mapper/trim_x-0 /vol5
- *     -> mount -t xfs -o noquota,max_open_zones=128 /dev/mapper/trim_x-0 /vol5
+ *     -> mount -t xfs -o prjquota,max_open_zones=128 /dev/mapper/trim_x-0 /vol5
  *
  * Gates - every one of them must pass, and any doubt means pass through
  * ---------------------------------------------------------------------
@@ -30,7 +30,7 @@
  *   6. The device really carries the XFS magic at offset 0.
  *
  * Options are merged, never dropped: the caller's -o values are kept and
- * noquota is added; max_open_zones=128 is added only when the device reports
+ * prjquota is added; max_open_zones=128 is added only when the device reports
  * host-managed zones, because the option is meaningless otherwise.
  *
  * There is no dynamic allocation on the rewrite path, and a failure to plan a

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""跨文件一致性检查：同一套存储常量散落在 Python / C / JS 里。
+
+为什么需要这个测试：
+  挂载选项、模式清单、mkfs 特性这几样东西分散在四个文件里：
+    bin/force_initialize.py    格式化 / 恢复映射
+    bin/automount.py           开机挂载
+    compat/fnos-mountshim.c    拦截飞牛自己的 mount 命令
+    www/app.js                 界面
+  改一处漏一处不会报错，只会在运行时表现为「开机后 ACL 坏了」或
+  「恢复映射报 NameError」这类难查的问题。实测踩过两次：
+    - 恢复映射把 dict 当选项字符串传给 mount；
+    - 补了挂载选项却漏了同文件里的 FNOS_FSTYPES 常量。
+  所以这里把「必须一致」的部分钉死。
+"""
+
+import io
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP = os.path.join(ROOT, "app")
+sys.path.insert(0, os.path.join(APP, "bin"))
+
+passed = 0
+failed = 0
+
+
+def check(name, condition, detail=""):
+    global passed, failed
+    if condition:
+        passed += 1
+        print("PASS " + name)
+    else:
+        failed += 1
+        print("FAIL " + name + ("  " + detail if detail else ""))
+
+
+def read(path):
+    return io.open(os.path.join(APP, path), encoding="utf-8").read()
+
+
+import force_initialize as fi
+import automount as am
+import reconcile as rc
+
+print("== 挂载选项三处一致 ==")
+check("force_initialize 与 automount 的挂载选项相同",
+      fi.FNOS_MOUNT_OPTIONS == am.FNOS_MOUNT_OPTIONS,
+      repr(fi.FNOS_MOUNT_OPTIONS) + " vs " + repr(am.FNOS_MOUNT_OPTIONS))
+
+for mode in fi.FNOS_MODES:
+    opts = fi.FNOS_MOUNT_OPTIONS.get(mode, "")
+    check(mode + " 的挂载选项带 prjquota", "prjquota" in opts, opts)
+
+check("XFS 挂载选项不带 noquota",
+      "noquota" not in fi.FNOS_MOUNT_OPTIONS[fi.FNOS_XFS],
+      fi.FNOS_MOUNT_OPTIONS[fi.FNOS_XFS])
+check("F2FS 挂载选项保留 mode=lfs",
+      "mode=lfs" in fi.FNOS_MOUNT_OPTIONS[fi.FNOS_F2FS],
+      fi.FNOS_MOUNT_OPTIONS[fi.FNOS_F2FS])
+
+shim = read("compat/fnos-mountshim.c")
+check("shim 的基础选项与 Python 一致（prjquota）",
+      'SHIM_OPT_BASE = "prjquota"' in shim)
+check("shim 没有把 noquota 当实际选项",
+      'SHIM_OPT_BASE = "noquota"' not in shim)
+check("shim 的区带选项与 Python 一致（max_open_zones=128）",
+      'SHIM_OPT_ZONED = "max_open_zones=128"' in shim)
+
+print()
+print("== 模式清单一致 ==")
+check("force_initialize 与 automount 的 FNOS_MODES 相同",
+      set(fi.FNOS_MODES) == set(am.FNOS_MODES),
+      repr(fi.FNOS_MODES) + " vs " + repr(am.FNOS_MODES))
+check("reconcile 认得全部 FNOS 模式",
+      set(fi.FNOS_MODES) <= set(rc.KNOWN_MODES), repr(rc.KNOWN_MODES))
+check("force_initialize 与 automount 的 fstype 映射相同",
+      fi.FNOS_FSTYPES == am.FNOS_FSTYPES,
+      repr(fi.FNOS_FSTYPES) + " vs " + repr(am.FNOS_FSTYPES))
+
+app_js = read("www/app.js")
+for mode in fi.FNOS_MODES:
+    check("app.js 认得模式 " + mode, ("'" + mode + "'") in app_js)
+
+print()
+print("== f2fs 的 project_quota 特性 ==")
+check("F2FS_FEATURES 含 project_quota",
+      "project_quota" in fi.F2FS_FEATURES, fi.F2FS_FEATURES)
+check("F2FS_FEATURES 含 extra_attr",
+      "extra_attr" in fi.F2FS_FEATURES, fi.F2FS_FEATURES)
+
+force_src = read("bin/force_initialize.py")
+mkfs_calls = [line for line in force_src.splitlines()
+              if '"mkfs.f2fs"' in line and 'run(' in line]
+check("找到至少两个 mkfs.f2fs 调用点", len(mkfs_calls) >= 2, str(len(mkfs_calls)))
+for call in mkfs_calls:
+    check("mkfs.f2fs 调用带特性参数", "F2FS_FEATURES" in call, call.strip())
+
+print()
+print("== 挂载调用点不得把 dict 当字符串 ==")
+bad = []
+for path, label in (("bin/force_initialize.py", "force_initialize"),
+                    ("bin/automount.py", "automount")):
+    for number, line in enumerate(read(path).splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        # 出现 FNOS_MOUNT_OPTIONS 但既没下标也没 .get，就是把 dict 当字符串用了
+        used_as_string = ("FNOS_MOUNT_OPTIONS" in line
+                          and "FNOS_MOUNT_OPTIONS[" not in line
+                          and "FNOS_MOUNT_OPTIONS.get" not in line
+                          and "FNOS_MOUNT_OPTIONS =" not in line
+                          and not stripped.startswith("#"))
+        if used_as_string:
+            bad.append("{}:{} {}".format(label, number, stripped))
+check("没有地方直接把 FNOS_MOUNT_OPTIONS 当字符串用", not bad, "; ".join(bad))
+
+print()
+print("== pvs 注入覆盖全部 FNOS 模式 ==")
+decoy = read("bin/pvs_decoy.py")
+for mode in fi.FNOS_MODES:
+    check("pvs_decoy 覆盖 " + mode,
+          ("'" + mode + "'") in decoy or ('"' + mode + '"') in decoy)
+
+print()
+print("{}/{} passed, {} failed".format(passed, passed, failed))
+sys.exit(0 if failed == 0 else 1)

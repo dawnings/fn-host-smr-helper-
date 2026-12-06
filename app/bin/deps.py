@@ -144,12 +144,14 @@ DEFAULT_SPECS = (
         "name": "mkfs.f2fs",
         "label": "f2fs-tools (mkfs.f2fs)",
         "flags": ("-V", "--version"),
-        "minimum": (1, 13, 0),
+        # 1.15 起才认 project_quota 特性。飞牛空间（F2FS）必须在 mkfs 时开
+        # 这个特性，否则飞牛设 project ID 会 EOPNOTSUPP，用户目录和团队目录
+        # 都建不出来（见 force_initialize.F2FS_FEATURES）。
+        "minimum": (1, 15, 0),
         "modes": ("f2fs-zoned", "fnos-f2fs"),
         "packages": ("f2fs-tools",),
         "tiers": ("bookworm-backports", "sid"),
-        # No source fallback: f2fs-tools is in every Debian release, and the
-        # zoned flag this app needs has been there since 1.13.
+        # No source fallback: f2fs-tools is in every Debian release.
         "source": None,
     },
     {

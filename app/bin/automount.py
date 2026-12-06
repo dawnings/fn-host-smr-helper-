@@ -573,7 +573,7 @@ def mount_fnos(result, run=None, mounts_path=None):
     code, output = _mount_with_retry(
         run,
         ["mount", "-t", FNOS_FSTYPES.get(mode, "xfs"),
-         "-o", FNOS_MOUNT_OPTIONS.get(mode, "noquota"),
+         "-o", FNOS_MOUNT_OPTIONS.get(mode, "prjquota"),
          mapper, mountpoint],
         mountpoint)
     if code:
