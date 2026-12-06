@@ -10,11 +10,16 @@
 #include <linux/libata.h>
 #include <linux/dma-mapping.h>
 
-static char *ncq = "", *dma32 = "";
+static char *ncq = "", *dma32 = "", *speed = "";
+static int speed_mbps;
 module_param(ncq, charp, 0400);
 module_param(dma32, charp, 0400);
+module_param(speed, charp, 0400);
+module_param(speed_mbps, int, 0400);
 MODULE_PARM_DESC(ncq, "Comma separated PCI BDFs whose ATA devices must not use NCQ");
 MODULE_PARM_DESC(dma32, "Comma separated PCI BDFs whose drivers get a 32 bit DMA mask request");
+MODULE_PARM_DESC(speed, "Comma separated PCI BDFs whose link speed is capped");
+MODULE_PARM_DESC(speed_mbps, "Link speed ceiling in Mbit/s (1500, 3000 or 6000) applied to the speed list");
 
 /* Match a PCI BDF against the comma separated parameter list (unchanged). */
 static bool selected(const char *list, struct device *d)
@@ -71,6 +76,37 @@ static int cfg_hook(struct kprobe *k, struct pt_regs *r)
 	return 0;
 }
 
+/* Cap the negotiated link speed before each reset.
+ *
+ * sata_spd_limit is a bitmask of admissible speeds (bit0 1.5G, bit1 3.0G,
+ * bit2 6.0G). Clearing the higher bits makes the next negotiation step down
+ * instead of retrying an unstable rate. The kernel exposes the field read-only
+ * through sysfs, so this runs here, immediately before the reset consumes it.
+ */
+static int speed_hook(struct kprobe *k, struct pt_regs *r)
+{
+	struct ata_link *link = (void *)regs_get_kernel_argument(r, 0);
+	unsigned int cap;
+
+	if (!link || !link->ap || !link->ap->host || !link->ap->host->dev)
+		return 0;
+	if (!selected(speed, link->ap->host->dev))
+		return 0;
+	if (speed_mbps >= 6000)
+		cap = 0x7;
+	else if (speed_mbps >= 3000)
+		cap = 0x3;
+	else
+		cap = 0x1;
+	if (link->sata_spd_limit & ~cap) {
+		link->sata_spd_limit &= cap;
+		pr_info("smr_policy: %s port%u link speed capped to %d Mbps\n",
+			dev_name(link->ap->host->dev), link->ap->port_no,
+			speed_mbps >= 6000 ? 6000 : (speed_mbps >= 3000 ? 3000 : 1500));
+	}
+	return 0;
+}
+
 static struct kprobe streaming = {
 	.symbol_name = "dma_set_mask",
 	.pre_handler = mask_hook,
@@ -83,10 +119,16 @@ static struct kprobe configure = {
 	.symbol_name = "ata_dev_configure",
 	.pre_handler = cfg_hook,
 };
-static bool a, b, c;
+static struct kprobe reduce = {
+	.symbol_name = "ata_eh_reset",
+	.pre_handler = speed_hook,
+};
+static bool a, b, c, d;
 
 static void release(void)
 {
+	if (d)
+		unregister_kprobe(&reduce);
 	if (c)
 		unregister_kprobe(&configure);
 	if (b)
@@ -118,6 +160,16 @@ static int __init start(void)
 		if (rc)
 			goto fail;
 		c = true;
+	}
+
+	if (speed && *speed) {
+		/* Non-fatal: a missing ata_eh_reset must not disable NCQ/DMA policy. */
+		rc = register_kprobe(&reduce);
+		if (rc)
+			pr_warn("smr_policy: ata_eh_reset not probeable (%d); speed cap inactive\n",
+				rc);
+		else
+			d = true;
 	}
 	pr_info("smr_policy: controller policies registered; existing DMA allocations unchanged\n");
 	return 0;
