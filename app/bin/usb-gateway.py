@@ -19,10 +19,21 @@ from urllib.parse import urlsplit
 
 from scan import scan
 from native_registry import rebuild
+import link_policy
 from release_empty_vg import release_empty_vg
-from force_initialize import initialize as force_initialize
+from automount import status as automount_status
+import reconcile
+from force_initialize import (initialize as force_initialize,
+                              format_options as format_options,
+                              mount_external as format_mount,
+                              adopt_external,
+                              release_fnos_xfs as release_fnos_volume,
+                              remount_volume,
+                              MODE_INFO as FORMAT_MODE_INFO)
 from zoned_status import mappings, reclaim
 from port_identify import identify, ports
+from repair_mapping import repair as repair_mapping, status as mapping_status
+import deps
 
 
 HOP_HEADERS = {
@@ -36,6 +47,59 @@ PORT_ROUTES = {"/api/port-identify", "/app/smr-manager/api/port-identify"}
 USB_ROUTES = {"/api/usb-scan", "/app/smr-manager/api/usb-scan"}
 RELEASE_ROUTES = {"/api/release-empty-vg", "/app/smr-manager/api/release-empty-vg"}
 INITIALIZE_ROUTES = {"/api/initialize-selected", "/app/smr-manager/api/initialize-selected"}
+REPAIR_ROUTES = {"/api/repair-mapping", "/app/smr-manager/api/repair-mapping"}
+LINK_ROUTES = {"/api/link-policy", "/app/smr-manager/api/link-policy"}
+FORMAT_ROUTES = {"/api/format-options", "/app/smr-manager/api/format-options"}
+FORMAT_MOUNT_ROUTES = {"/api/format-mount", "/app/smr-manager/api/format-mount"}
+AUTOMOUNT_ROUTES = {"/api/automount-status", "/app/smr-manager/api/automount-status"}
+RECONCILE_STATUS_ROUTES = {"/api/reconcile-status", "/app/smr-manager/api/reconcile-status"}
+RECONCILE_APPLY_ROUTES = {"/api/reconcile-apply", "/app/smr-manager/api/reconcile-apply"}
+DEPS_STATUS_ROUTES = {"/api/deps-status", "/app/smr-manager/api/deps-status"}
+DEPS_INSTALL_ROUTES = {"/api/deps-install", "/app/smr-manager/api/deps-install"}
+
+# Only one dependency install at a time.  A source build can take ten minutes,
+# and two concurrent apt runs would fight over dpkg's lock.
+DEPS_INSTALL_LOCK = RLock()
+
+# Every path this gateway answers itself instead of proxying to the SATA
+# backend.  Kept in one place so the package checks can diff it against the
+# routes the UI actually calls.
+ROUTES = (ZONED_ROUTES | REGISTRY_ROUTES | ASSOCIATION_ROUTES | PORT_ROUTES |
+          USB_ROUTES | RELEASE_ROUTES | INITIALIZE_ROUTES | REPAIR_ROUTES |
+          LINK_ROUTES | FORMAT_ROUTES | FORMAT_MOUNT_ROUTES |
+          AUTOMOUNT_ROUTES | RECONCILE_STATUS_ROUTES | RECONCILE_APPLY_ROUTES |
+          DEPS_STATUS_ROUTES | DEPS_INSTALL_ROUTES)
+
+
+def link_error_status(error):
+    """Expected rejections answer 409; possible loss of kernel protection 500.
+
+    link_policy marks a failure that left smr_policy unloaded with critical=True:
+    that is not a 4xx, the box needs attention.
+    """
+    if getattr(error, "critical", False):
+        return 500
+    if isinstance(error, (ValueError, OSError, http.client.HTTPException)):
+        return 409
+    if type(error).__name__ in ("PolicyError", "ModuleUnavailable"):
+        return 409
+    return 500
+
+
+def format_options_fallback(reason):
+    """Describe every mode as unavailable so the dialog can still render.
+
+    The mode list, labels and warnings come from force_initialize, so a probe
+    failure degrades to "everything disabled, here is why" instead of an empty
+    page or a missing endpoint.
+    """
+    modes = []
+    for mode, info in FORMAT_MODE_INFO.items():
+        modes.append({"id": mode, "label": info["label"], "desc": info["desc"],
+                      "perf": info["perf"], "warning": info["warning"],
+                      "available": False, "reason": reason,
+                      "tool": info["tool"], "tool_path": "", "tool_version": ""})
+    return {"modes": modes, "recommended": "", "error": reason}
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -91,6 +155,33 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in INITIALIZE_ROUTES:
             self.initialize_selected(path)
+            return
+        if path in REPAIR_ROUTES:
+            self.repair_mapping_route(path)
+            return
+        if path in LINK_ROUTES:
+            self.link_policy_route(path)
+            return
+        if path in FORMAT_ROUTES:
+            self.format_options_route(path)
+            return
+        if path in FORMAT_MOUNT_ROUTES:
+            self.format_mount_route(path)
+            return
+        if path in AUTOMOUNT_ROUTES:
+            self.automount_status_route(path)
+            return
+        if path in RECONCILE_STATUS_ROUTES:
+            self.reconcile_status_route(path)
+            return
+        if path in RECONCILE_APPLY_ROUTES:
+            self.reconcile_apply_route(path)
+            return
+        if path in DEPS_STATUS_ROUTES:
+            self.deps_status_route(path)
+            return
+        if path in DEPS_INSTALL_ROUTES:
+            self.deps_install_route(path)
             return
         if path in PORT_ROUTES | REGISTRY_ROUTES | ZONED_ROUTES:
             self.port_identify(path)
@@ -338,7 +429,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.var, self.server.root,
                     payload.get("serial"), payload.get("device"),
                     payload.get("model") or "Host-SMR", payload.get("mode"),
-                    payload.get("confirm"),
+                    payload.get("confirm"), payload.get("mount_name"),
                 )
                 reload_error = ""
                 try:
@@ -354,7 +445,486 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
                 http.client.HTTPException) as error:
             status, data = 409, {"error": str(error)}
+        except Exception as error:
+            # Formatting drives destructive disk steps: never answer with an
+            # empty body, the page has to be able to say what went wrong.
+            print("Initialize selected failed: {!r}".format(error), flush=True)
+            status, data = 500, {"error": "格式化失败：{}".format(error)}
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def format_options_route(self, path):
+        """Report which formatting modes this machine can create right now.
+
+        GET only.  The probe only runs mkfs --version, so it never touches a
+        disk and does not need the SATA backend: the dialog stays usable while
+        the backend is restarting.  A probe failure is still answered as JSON
+        with every mode disabled, because a blank dialog would leave the user
+        unable to tell why nothing can be selected.
+        """
+        if self.command not in {"GET", "HEAD"}:
+            self.send_error(405)
+            return
+        status = 200
+        try:
+            data = format_options()
+        except Exception as error:
+            print("Format options: {!r}".format(error), flush=True)
+            status = 500
+            data = format_options_fallback("读取格式化能力失败：{}".format(error))
+        body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(body)
+
+    def format_mount_route(self, path):
+        """Mount, unmount or release an app-managed volume.
+
+        action=mount|unmount handles the /vol00 bare-zoned volumes;
+        action=release turns a fnos-xfs storage space back into a plain disk
+        (delete our mount row, lazy unmount, drop the dm mapping, forget it).
+
+        The compiled backend mounts dm-zoned + Btrfs only, so an xfs-zoned or
+        zonefs volume has to be mounted here or not at all. Every failure is
+        answered as JSON: the page has to be able to say why a disk stays
+        unmounted.
+        """
+        if self.command != "POST":
+            self.send_error(405)
+            return
+        self.connection.settimeout(300)
+        status, data = 200, {"ok": False, "error": "挂载请求处理失败。"}
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                raise ValueError("请求长度无效。")
+            length = int(lengths[0])
+            if not 0 < length <= 1024:
+                raise ValueError("请求长度无效。")
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效。")
+            with self.server.backend.lock:
+                state = self.backend_state(path)
+                token = state.get("csrf")
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not isinstance(token, str) or not token or not hmac.compare_digest(
+                        token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+                if (state.get("job") or {}).get("status") == "running":
+                    raise ValueError("有磁盘任务正在运行，请等待完成。")
+                action = str(payload.get("action") or "mount")
+                if action == "adopt":
+                    # 登记一块已经在 /vol00 下挂载、但本应用还没有记录的盘。
+                    # 只读事实、只写记录，不挂载也不卸载。
+                    data = adopt_external(self.server.var, payload.get("serial"))
+                elif action == "remount":
+                    # 把外置卷挂到用户指定的目录名（/vol00/<name>）。
+                    data = remount_volume(self.server.var, payload.get("serial"),
+                                          payload.get("mount_name"))
+                elif action == "release":
+                    # 拆回裸盘：删除本应用自己登记的 mount 行、lazy umount、
+                    # 移除 dm 映射，再从 volumes.json 里删掉这块盘的记录。
+                    data = release_fnos_volume(self.server.var,
+                                               payload.get("serial"))
+                else:
+                    data = format_mount(self.server.var, payload.get("serial"),
+                                        action)
+                data["ok"] = True
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                http.client.HTTPException) as error:
+            print("Format mount: {}".format(error), flush=True)
+            status, data = 409, {"ok": False, "error": str(error)}
+        except Exception as error:
+            print("Format mount failed: {!r}".format(error), flush=True)
+            status, data = 500, {"ok": False, "error": "挂载失败：{}".format(error)}
+        body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def automount_status_route(self, path):
+        """Read-only mount state of every app-managed bare-zoned volume.
+
+        GET only.  The answer comes from volumes.json, blkid and
+        /proc/self/mounts, so it needs neither the SATA backend nor its lock:
+        the page keeps working while the backend restarts.  Every failure is
+        answered as JSON, never as an empty body.
+        """
+        if self.command not in {"GET", "HEAD"}:
+            self.send_error(405)
+            return
+        status = 200
+        try:
+            data = automount_status(self.server.var)
+        except Exception as error:
+            # Read-only endpoint: a broken record must not take the page down.
+            print("Automount status failed: {!r}".format(error), flush=True)
+            status = 500
+            data = {"ok": False, "error": "读取自动挂载状态失败：{}".format(error),
+                    "records": [], "counts": {"total": 0}}
+        try:
+            body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            status = 500
+            body = json.dumps({"ok": False,
+                               "error": "自动挂载状态无法序列化：{}".format(error),
+                               "records": []},
+                              ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(body)
+
+    def reconcile_status_route(self, path):
+        """Report what volumes.json should contain, derived from the machine.
+
+        Read-only.  When the sidecar is lost or corrupt every app-managed volume
+        silently stops being managed, so the page needs a way to show the derived
+        records and the difference against what is on disk.
+        """
+        if self.command not in {"GET", "HEAD"}:
+            self.send_error(405)
+            return
+        status = 200
+        try:
+            data = reconcile.status(self.server.var)
+        except Exception as error:
+            print("Reconcile status failed: {!r}".format(error), flush=True)
+            status = 500
+            data = {"ok": False, "error": "读取卷记录失败：{}".format(error),
+                    "warnings": [], "records": {}}
+        self._send_json(status, data)
+
+    def reconcile_apply_route(self, path):
+        """Rewrite volumes.json from derived facts.  Needs the CSRF token."""
+        if self.command != "POST":
+            self.send_error(405)
+            return
+        status, data = 200, {"ok": False, "error": "重建卷记录失败。"}
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                raise ValueError("请求长度无效。")
+            length = int(lengths[0])
+            if not 0 <= length <= 1024:
+                raise ValueError("请求长度无效。")
+            payload = json.loads(self.rfile.read(length)) if length else {}
+            if not isinstance(payload, dict):
+                raise ValueError("请求格式无效。")
+            with self.server.backend.lock:
+                state = self.backend_state(path)
+                token = state.get("csrf")
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not isinstance(token, str) or not token or not hmac.compare_digest(
+                        token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+                data = reconcile.apply(self.server.var,
+                                       keep_unknown=not payload.get("dropUnknown"))
+                data["ok"] = True
+        except (OSError, ValueError, RuntimeError,
+                subprocess.SubprocessError, http.client.HTTPException) as error:
+            print("Reconcile apply: {}".format(error), flush=True)
+            status, data = 409, {"ok": False, "error": str(error)}
+        except Exception as error:
+            print("Reconcile apply failed: {!r}".format(error), flush=True)
+            status, data = 500, {"ok": False, "error": "重建失败：{}".format(error)}
+        self._send_json(status, data)
+
+    def deps_status_route(self, path):
+        """Read-only: which formatting tools exist here, and how old they are.
+
+        GET only.  deps.status() runs --version style probes and reads disk
+        usage; it never calls apt, never touches the network and never writes.
+        The answer therefore stays available while the SATA backend restarts,
+        and the settings page can show the version next to "can be installed
+        automatically".
+        """
+        if self.command not in {"GET", "HEAD"}:
+            self.send_error(405)
+            return
+        status = 200
+        try:
+            data = deps.status(root=self.server.root, var=self.server.var)
+        except Exception as error:
+            # Read-only endpoint: a broken probe must not take the page down.
+            print("Deps status failed: {!r}".format(error), flush=True)
+            status = 500
+            data = {"ok": False, "tools": [], "missing": [], "installable": [],
+                    "error": "读取依赖状态失败：{}".format(error)}
+        self._send_json(status, data)
+
+    def deps_install_route(self, path):
+        """Install the missing formatting tools; needs the CSRF token.
+
+        A source build can take ten minutes, so the socket timeout is raised and
+        the page has to show a progress hint.  Only one install runs at a time.
+        The backend lock is taken just to read the CSRF token and the job state:
+        holding it for the whole install would block disk actions for minutes.
+        """
+        if self.command != "POST":
+            self.send_error(405)
+            return
+        self.connection.settimeout(3600)
+        status, data = 200, {"ok": False, "error": "补齐依赖失败。"}
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                raise ValueError("请求长度无效。")
+            length = int(lengths[0])
+            if not 0 <= length <= 1024:
+                raise ValueError("请求长度无效。")
+            if length:
+                if not isinstance(json.loads(self.rfile.read(length)), dict):
+                    raise ValueError("请求格式无效。")
+            with self.server.backend.lock:
+                state = self.backend_state(path)
+            token = state.get("csrf")
+            supplied = self.headers.get("X-CSRF-Token", "")
+            if not isinstance(token, str) or not token or not hmac.compare_digest(
+                    token.encode(), supplied.encode()):
+                self.send_error(403)
+                return
+            if (state.get("job") or {}).get("status") == "running":
+                raise ValueError("有磁盘任务正在运行，请等待完成后再补齐依赖。")
+            if not DEPS_INSTALL_LOCK.acquire(blocking=False):
+                raise ValueError("已有补齐依赖任务正在运行，请等待完成。")
+            try:
+                data = deps.install(root=self.server.root, var=self.server.var)
+            finally:
+                DEPS_INSTALL_LOCK.release()
+            data["ok"] = bool(data.get("ok"))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                http.client.HTTPException) as error:
+            print("Deps install: {}".format(error), flush=True)
+            status, data = 409, {"ok": False, "error": str(error)}
+        except Exception as error:
+            print("Deps install failed: {!r}".format(error), flush=True)
+            status, data = 500, {"ok": False,
+                                 "error": "补齐依赖失败：{}".format(error)}
+        self._send_json(status, data)
+
+    def _send_json(self, status, data):
+        """Serialise one JSON answer, degrading to a JSON error instead of a crash."""
+        try:
+            body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            status = 500
+            body = json.dumps({"ok": False,
+                               "error": "结果无法序列化：{}".format(error)},
+                              ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def repair_mapping_route(self, path):
+        """Report mapping health, or rebuild the mapping of one disk.
+
+        GET is the read-only status view. POST runs the repair script with
+        --apply. Every failure is returned as JSON: the endpoint drives
+        destructive disk steps, so an empty or HTML-only reply would leave the
+        UI unable to say what happened.
+        """
+        if self.command not in {"GET", "POST"}:
+            self.send_error(405)
+            return
+        if self.command == "POST":
+            # Unmounting the volume and rebuilding the mapping takes longer
+            # than the generic request timeout.
+            self.connection.settimeout(900)
+        status = 200
+        data = {"error": "修复请求处理失败。"}
+        try:
+            try:
+                with self.server.backend.lock:
+                    state = self.backend_state(path)
+            except PermissionError:
+                self.send_error(403)
+                return
+            except (OSError, http.client.HTTPException, ValueError):
+                self.send_error(502, "SATA backend unavailable")
+                return
+
+            token = state.get("csrf")
+            if not isinstance(token, str) or not token:
+                self.send_error(403)
+                return
+
+            if self.command == "GET":
+                data = mapping_status(self.server.var)
+            else:
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not hmac.compare_digest(token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                    raise ValueError("请求长度无效。")
+                length = int(lengths[0])
+                if not 0 < length <= 4096:
+                    raise ValueError("请求长度无效。")
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict) or not isinstance(payload.get("serial"), str):
+                    raise ValueError("请选择要修复的硬盘。")
+                # Re-read the token and the job state inside the lock, as the
+                # other destructive endpoints do, so a backend reload cannot
+                # invalidate the check between validation and execution.
+                with self.server.backend.lock:
+                    fresh = self.backend_state(path)
+                    fresh_token = fresh.get("csrf")
+                    if not isinstance(fresh_token, str) or not hmac.compare_digest(
+                            fresh_token.encode(), supplied.encode()):
+                        self.send_error(403)
+                        return
+                    if (fresh.get("job") or {}).get("status") == "running":
+                        raise ValueError("有磁盘任务正在运行，请等待完成。")
+                    data = repair_mapping(self.server.var, self.server.root,
+                                          payload["serial"], apply=True)
+                    try:
+                        self.server.backend.reload()
+                    except (RuntimeError, OSError) as error:
+                        message = str(data.get("message") or "")
+                        data["message"] = message + "（后端刷新失败：{}）".format(error)
+        except ValueError as error:
+            print("Repair mapping: {}".format(error), flush=True)
+            status, data = 409, {"error": str(error)}
+        except (OSError, RuntimeError, subprocess.SubprocessError,
+                http.client.HTTPException) as error:
+            print("Repair mapping: {}".format(error), flush=True)
+            status, data = 409, {"error": str(error)}
+        except Exception as error:
+            # Last resort: never answer with an empty body.
+            print("Repair mapping failed: {!r}".format(error), flush=True)
+            status, data = 500, {"error": "修复映射失败：{}".format(error)}
+        try:
+            body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            status = 500
+            body = json.dumps({"error": "修复结果无法序列化：{}".format(error)},
+                              ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def link_policy_route(self, path):
+        """Read or change the SATA link policy: ALPM and the link speed cap.
+
+        GET reports the saved policy, the live scsi_host/ata_link state and the
+        module parameters.  POST writes /etc/smr-manager/{speed,alpm} and then
+        reloads smr_policy with the new parameters; that reload is the risky
+        part, so it is rolled back inside link_policy.apply_policy and every
+        failure is answered with JSON — an empty body would leave the UI unable
+        to say whether the kernel still carries NCQ protection.
+        """
+        if self.command not in {"GET", "POST"}:
+            self.send_error(405)
+            return
+        status = 200
+        data = {"ok": False, "error": "链路策略请求处理失败。"}
+        try:
+            if self.command == "GET":
+                # No backend call: reading config files and sysfs cannot break
+                # the page even when the SATA backend is restarting.
+                data = link_policy.link_state(sysfs=self.server.sysfs)
+            else:
+                # rmmod + modprobe can take a moment longer than a plain read.
+                self.connection.settimeout(120)
+                try:
+                    with self.server.backend.lock:
+                        state = self.backend_state(path)
+                except PermissionError:
+                    self.send_error(403)
+                    return
+                except (OSError, http.client.HTTPException, ValueError):
+                    self.send_error(502, "SATA backend unavailable")
+                    return
+                token = state.get("csrf")
+                if not isinstance(token, str) or not token:
+                    self.send_error(403)
+                    return
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not hmac.compare_digest(token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                    raise ValueError("请求长度无效。")
+                length = int(lengths[0])
+                if not 0 < length <= 4096:
+                    raise ValueError("请求长度无效。")
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict):
+                    raise ValueError("请求格式无效。")
+
+                with self.server.backend.lock:
+                    # Re-read the token and job state inside the lock, like the
+                    # other write paths: a reload must not race a disk task.
+                    fresh = self.backend_state(path)
+                    fresh_token = fresh.get("csrf")
+                    if not isinstance(fresh_token, str) or not hmac.compare_digest(
+                            fresh_token.encode(), supplied.encode()):
+                        self.send_error(403)
+                        return
+                    if (fresh.get("job") or {}).get("status") == "running":
+                        raise ValueError("有磁盘任务正在运行，请等待完成。")
+                    result = link_policy.apply_policy(
+                        payload.get("speed_mbps"), payload.get("alpm"),
+                        sysfs=self.server.sysfs)
+
+                data = link_policy.link_state(sysfs=self.server.sysfs)
+                data["ok"] = True
+                data["backups"] = result.get("backups") or []
+                data["alpm_applied"] = result.get("alpm_applied") or {}
+                data["module"] = result.get("module") or {}
+                data["message"] = result.get("message") or "链路策略已保存。"
+                warnings = list(data.get("warnings") or []) + \
+                    list(result.get("warnings") or [])
+                deduped = []
+                for warning in warnings:
+                    if warning not in deduped:
+                        deduped.append(warning)
+                data["warnings"] = deduped
+        except Exception as error:
+            # Every failure becomes JSON: an empty body would leave the UI
+            # unable to say whether the kernel still carries NCQ protection.
+            status = link_error_status(error)
+            if status >= 500:
+                print("Link policy failed: {!r}".format(error), flush=True)
+            else:
+                print("Link policy: {}".format(error), flush=True)
+            data = {"ok": False, "error": str(error) or "链路策略处理失败。"}
+        try:
+            body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            status = 500
+            body = json.dumps({"ok": False,
+                               "error": "链路策略结果无法序列化：{}".format(error)},
+                              ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

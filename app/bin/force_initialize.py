@@ -1,4 +1,28 @@
-"""Initialize the exact Host-SMR device selected and confirmed in the UI."""
+"""Initialize the exact Host-SMR device selected and confirmed in the UI.
+
+Five formatting modes, all starting from the same confirmed device:
+
+  native       dm-zoned + LVM + Btrfs, handed to fnOS as a storage pool.
+  btrfs-zoned  mkfs.btrfs -d single -m single straight on the zones.
+  zonefs       mkzonefs straight on the zones (append-only archive).
+  xfs-zoned    mkfs.xfs straight on the zones: metadata lives in the
+               conventional zones, data in the sequential zones.
+  fnos-xfs     one plain dm-linear mapping over the whole device, mkfs.xfs on
+               it, and a row in fnOS's own mount table: fnOS shows it as a
+               native storage space and mounts it, but the filesystem is XFS
+               instead of Btrfs.
+
+The three "zoned" modes deliberately skip dm-zoned: its random-zone garbage
+collection is what makes large copies crawl, so a bare filesystem on the
+host-managed device is simpler and much faster.  Only native keeps the mapping,
+because fnOS mounts and manages that volume itself through LVM.  fnos-xfs also
+keeps a mapping, but a trivial one: a single linear target, no LVM and no
+garbage collection, so the disk performs like a bare XFS filesystem.
+
+"external" is the mode name the page used before this change.  It is accepted
+as an alias for btrfs-zoned, because dm-zoned is exactly what the alias was
+hiding: an old client must not silently get the slow path again.
+"""
 
 import fcntl
 import json
@@ -9,6 +33,119 @@ import shutil
 import subprocess
 import time
 import uuid
+
+
+NATIVE = "native"
+BTRFS_ZONED = "btrfs-zoned"
+ZONEFS = "zonefs"
+XFS_ZONED = "xfs-zoned"
+FNOS_XFS = "fnos-xfs"
+FNOS_F2FS = "fnos-f2fs"
+F2FS_ZONED = "f2fs-zoned"
+# fnOS 存储空间：dm-linear + 一个能当 btrfs 用的文件系统。
+FNOS_MODES = (FNOS_XFS, FNOS_F2FS)
+MODES = (NATIVE, BTRFS_ZONED, ZONEFS, XFS_ZONED, F2FS_ZONED, FNOS_XFS, FNOS_F2FS)
+ALIASES = {"external": BTRFS_ZONED}
+RECOMMENDED = XFS_ZONED
+
+# Filesystem type used to mount each mode this module mounts itself under
+# /vol00.  native is mounted by fnOS through its own storage stack, and
+# fnos-xfs is mounted on /vol<id> by the code below, so neither has an entry.
+MOUNT_TYPES = {BTRFS_ZONED: "btrfs", ZONEFS: "zonefs", XFS_ZONED: "xfs",
+               F2FS_ZONED: "f2fs"}
+# Reverse map used when a volume already exists on disk and has to be adopted
+# rather than formatted: the probed filesystem says which mode it must be.
+BARE_FSTYPES = {fstype: mode for mode, fstype in MOUNT_TYPES.items()}
+
+# External volumes are mounted under /vol00/<model>_<serial>. Module level
+# paths keep the mount point and the lock testable without a real /vol00.
+VOL00 = Path("/vol00")
+LOCK_PATH = "/run/smr-manager.lock"
+
+# One source of truth for the API and the page: the gateway forwards these
+# fields verbatim and the dialog renders them, so the wording cannot drift.
+MODE_INFO = {
+    NATIVE: {
+        "label": "飞牛原生空间（BTRFS）",
+        "tool": "dmzadm",
+        "desc": "dm-zoned + LVM + Btrfs，格式化后到飞牛「存储空间管理」挂载。",
+        "perf": "兼容性最好，但写入要穿过 dm-zoned 的区带映射。",
+        "warning": "底层是 dm-zoned：随机区回收会写放大，大文件复制可能慢到不可用。",
+    },
+    BTRFS_ZONED: {
+        "label": "Btrfs（zoned）",
+        "tool": "mkfs.btrfs",
+        "desc": "裸盘直接 mkfs.btrfs（-d single -m single），挂到 /vol00。",
+        "perf": "顺序写接近盘速，随机写受区带顺序限制。",
+        "warning": "反复增删后空间无法回收：实测盘 65% 填充即 ENOSPC 死锁。",
+    },
+    ZONEFS: {
+        "label": "zonefs",
+        "tool": "mkzonefs",
+        "desc": "裸盘直接 mkzonefs，每个区带是一个只能追加写的文件。",
+        "perf": "最接近裸盘顺序写，开销最小。",
+        "warning": "不能删除文件（EPERM）；掉线会 remount-ro。只适合写一次、读很多的归档。",
+    },
+    XFS_ZONED: {
+        "label": "XFS（zoned）",
+        "tool": "mkfs.xfs",
+        "desc": "裸盘 mkfs.xfs：元数据在 conventional 区带，数据在 sequential 区带。",
+        "perf": "实测顺序写 234 MiB/s、写放大 1.00x、删 40 GiB 空间 100% 回收。",
+        "warning": None,
+    },
+    F2FS_ZONED: {
+        "label": "F2FS（zoned）",
+        "tool": "mkfs.f2fs",
+        "desc": "裸盘 mkfs.f2fs -m：Flash-Friendly 文件系统以 LFS 模式跑在区带上，"
+                "垃圾回收由 f2fs 自己管理。",
+        "perf": "同盘实测：顺序写 204 MiB/s（XFS 171）、2000 小文件 0.2 s（XFS 0.7）；"
+                "但 O_DIRECT 写 161 MiB/s、读 209 MiB/s 略低于 XFS，且预占约 190 GB。",
+        "warning": "预占约 1.3% 容量做 GC 保留；飞牛不认 f2fs，只能挂 /vol00 当外置卷；"
+                   "长期增删后的回收行为没有 XFS 那么可预期。",
+    },
+    FNOS_XFS: {
+        "label": "飞牛原生空间（XFS）",
+        "tool": "mkfs.xfs",
+        "desc": "建一层 dm-linear 并登记到飞牛，格式化成 XFS：在飞牛「存储空间管理」"
+                "里显示为 /vol<N>，硬盘页也会把这块盘认作该空间的成员盘，"
+                "不再是「未使用」。",
+        "perf": "与裸盘 XFS 相同（dm-linear 实测零开销）：顺序写 233-236 MiB/s、"
+                "读 237 MiB/s、写放大 1.00x。",
+        "warning": "开机需要本应用重建映射；飞牛侧的 scrub、配额、快照对 XFS 不适用，"
+                   "点了会报错。切勿点飞牛的「尝试修复」——它会执行 LVM/mdadm 命令，"
+                   "而这里的 XFS 直接建在裸盘上，那些命令会破坏文件系统。",
+    },
+    FNOS_F2FS: {
+        "label": "飞牛原生空间（F2FS）",
+        "tool": "mkfs.f2fs",
+        "desc": "建一层 dm-linear 并登记到飞牛，格式化成 F2FS（LFS 模式）："
+                "同样显示在飞牛「存储空间管理」里，硬盘页也认成员盘。",
+        "perf": "外置卷实测：顺序写 204 MiB/s（XFS 171）、2000 小文件 0.2 s（XFS 0.7s）；"
+                "O_DIRECT 写 161、读 209 略低于 XFS。",
+        "warning": "比 XFS 多两个代价：预占约 1.3% 容量做 GC（14T 盘约 190 GB），"
+                   "飞牛会把它算成已用；长期反复增删后的回收行为不如 XFS 可预期。"
+                   "同样切勿点飞牛的「尝试修复」。",
+    },
+}
+
+# Tools are probed, never built.  xfs zoned support (zoned=1 in mkfs.xfs) is
+# what needs xfsprogs >= 6.15; btrfs has supported zoned devices since 5.12.
+TOOL_FLAGS = {
+    "mkfs.xfs": ("-V", "--version"),
+    "mkfs.btrfs": ("--version", "-V"),
+    "mkzonefs": ("--version",),
+    "mkfs.f2fs": ("-V", "--version"),
+}
+MIN_VERSIONS = {
+    "mkfs.xfs": (6, 15, 0),
+    "mkfs.btrfs": (5, 12, 0),
+    # -m (zoned support) arrived in f2fs-tools 1.13.0.
+    "mkfs.f2fs": (1, 13, 0),
+}
+# The gateway is started by the fnOS app runner, whose PATH is not guaranteed to
+# carry sbin entries, and mkfs tools live in /usr/sbin.
+TOOL_DIRS = ("/usr/sbin", "/sbin", "/usr/bin", "/bin",
+             "/usr/local/sbin", "/usr/local/bin")
 
 
 def run(args, check=True, timeout=300):
@@ -116,14 +253,215 @@ def _stop_old_volume(dm):
             pass
 
 
-def _format_device(device, serial, model, mode, dm, root):
+def normalize_mode(mode):
+    """Map a caller supplied mode onto one of MODES, or raise."""
+    if not isinstance(mode, str):
+        raise ValueError("请选择格式化用途。")
+    value = mode.strip()
+    value = ALIASES.get(value, value)
+    if value not in MODES:
+        raise ValueError("请选择格式化用途。")
+    return value
+
+
+def _find_tool(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    for directory in TOOL_DIRS:
+        candidate = Path(directory) / name
+        try:
+            if candidate.is_file() and os.access(str(candidate), os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return ""
+
+
+def _parse_version(text):
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def _tool_version(path, flags):
+    for flag in flags:
+        try:
+            result = run([path, flag], check=False, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        version = _parse_version((result.stdout or "") + "\n" + (result.stderr or ""))
+        if version:
+            return version
+    return None
+
+
+def detect_tools():
+    """Locate the formatting helpers and read their versions.
+
+    Read-only: every probe is a --version style call, nothing is written.  A
+    missing tool is reported instead of being installed or built: compiling
+    xfsprogs 6.15 on a NAS is slow and easy to get wrong.
+    """
+    tools = {}
+    for name, flags in TOOL_FLAGS.items():
+        path = _find_tool(name)
+        tools[name] = {"path": path,
+                       "version": _tool_version(path, flags) if path else None}
+    return tools
+
+
+def _version_text(version):
+    if not version:
+        return ""
+    return ".".join(str(part) for part in version)
+
+
+def _dm_zoned_available():
+    """True when the dm-zoned target can be loaded on this kernel.
+
+    "Loaded right now" is not the same question: a box whose mappings were just
+    torn down has no /sys/module/dm_zoned yet, and native formatting still
+    works because dmzadm modprobes the module on demand. Ask the kernel module
+    instead, and fall back to the .ko file when modinfo is unavailable.
+    """
+    if Path("/sys/module/dm_zoned").is_dir():
+        return True
+    try:
+        if run(["modinfo", "dm-zoned"], check=False, timeout=15).returncode == 0:
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        release = os.uname().release
+    except (AttributeError, OSError):
+        return False
+    for suffix in (".ko", ".ko.xz", ".ko.zst", ".ko.gz"):
+        if (Path("/lib/modules") / release / "kernel/drivers/md" /
+                ("dm-zoned" + suffix)).exists():
+            return True
+    return False
+
+
+def format_options(tools=None, module_available=None):
+    """Report every formatting mode: availability, trade-offs and warnings.
+
+    tools / module_available exist so the unit tests can describe a machine
+    without touching it (fake sysfs, fake version output).
+    """
+    if tools is None:
+        tools = detect_tools()
+    if module_available is None:
+        module_available = _dm_zoned_available()
+
+    modes = []
+    for mode in MODES:
+        info = MODE_INFO[mode]
+        available, reason = True, ""
+        tool_path, version_text = "", ""
+        if mode == NATIVE:
+            if not module_available:
+                available = False
+                reason = "内核没有 dm-zoned 模块，无法建立飞牛原生存储空间。"
+        else:
+            found = tools.get(info["tool"]) or {}
+            tool_path = found.get("path") or ""
+            version = found.get("version")
+            version_text = _version_text(version)
+            minimum = MIN_VERSIONS.get(info["tool"])
+            if not tool_path:
+                available = False
+                reason = ("缺少 {}。可在设置页「一键补齐依赖」里自动安装，"
+                          "或手动装好后重试。").format(info["tool"])
+            elif minimum and (version is None or tuple(version) < minimum):
+                available = False
+                reason = "{} 版本过低（{}），需要 {} 及以上。".format(
+                    info["tool"], version_text or "未知", _version_text(minimum))
+            elif mode in FNOS_MODES and available:
+                subscriber = _fnos_requirements()
+                if subscriber:
+                    available = False
+                    reason = subscriber
+        modes.append({
+            "id": mode,
+            "label": info["label"],
+            "desc": info["desc"],
+            "perf": info["perf"],
+            "warning": info["warning"],
+            "available": available,
+            "reason": reason,
+            "tool": info["tool"],
+            "tool_path": tool_path,
+            "tool_version": version_text,
+        })
+    return {"modes": modes, "recommended": RECOMMENDED}
+
+
+def _assert_idle(device):
+    """Refuse to format a device that is still mounted or held open."""
+    mounted = _mountpoints(device)
+    if mounted:
+        raise RuntimeError("设备仍挂载在 {}，请先卸载后再格式化。".format(
+            "、".join(mounted)))
+    try:
+        result = run(["fuser", "--mount", "--silent", device],
+                     check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        # fuser missing: the mount check above is still in force.
+        return
+    if result.returncode == 0:
+        raise RuntimeError("设备仍被进程占用，请先停止使用再格式化"
+                           "（fuser -m {}）。".format(device))
+
+
+def _release_device(device):
+    """Unmount everything on the device, then make sure nothing holds it."""
     for mountpoint in _mountpoints(device):
         result = run(["umount", "--", mountpoint], check=False)
         if result.returncode:
             run(["umount", "--lazy", "--", mountpoint])
+    _assert_idle(device)
+
+
+def _dm_mapped(dm):
+    if Path("/dev/mapper", dm).exists():
+        return True
+    result = run(["dmsetup", "info", "--columns", "--noheadings",
+                  "-o", "name", dm], check=False)
+    return result.returncode == 0
+
+
+def _drop_dm_zoning(device, dm, root):
+    """Remove the dm-zoned layer so the bare zoned device can be formatted."""
     _stop_old_volume(dm)
-    dmzadm = str(root / "compat" / "dmzadm")
+    if _dm_mapped(dm):
+        run(["dmsetup", "remove", "--", dm], check=False)
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+    run([str(Path(root) / "compat" / "dmzadm"), "--stop", device], check=False)
+
+
+def _label(model, serial):
+    return re.sub(r"[^A-Za-z0-9_.+-]+", "_", model or "").strip("_.")[:64] or serial
+
+
+def _read_uuid(target, mode):
+    if mode == ZONEFS:
+        # zonefs has no filesystem UUID; the device path is its identity.
+        return ""
+    result = run(["blkid", "-s", "UUID", "-o", "value", target], check=False)
+    fs_uuid = (result.stdout or "").strip()
+    if not fs_uuid:
+        raise RuntimeError("已完成格式化，但未能读取文件系统 UUID。")
+    return fs_uuid
+
+
+def _format_native(device, serial, model, mode, dm, root):
+    _release_device(device)
+    _stop_old_volume(dm)
+    dmzadm = str(Path(root) / "compat" / "dmzadm")
     run([dmzadm, "--stop", device], check=False)
+    _assert_idle(device)
     run([dmzadm, "--format", device, "--force", f"--label={dm}"], timeout=1800)
     run([dmzadm, "--start", device], timeout=300)
     run(["udevadm", "settle", "--timeout=10"], check=False)
@@ -132,49 +470,1275 @@ def _format_device(device, serial, model, mode, dm, root):
     run(["wipefs", "--all", "--force", mapper])
     vg = ""
     target = mapper
-    if mode == "native":
+    if mode == NATIVE:
         vg = "trim_" + str(uuid.uuid4()).replace("-", "_")
         run(["pvcreate", "--force", "--force", "--yes", mapper])
         run(["vgcreate", vg, mapper])
         run(["lvcreate", "--yes", "-l", "100%FREE", "-n", "0", vg])
         target = f"/dev/{vg}/0"
-    label = re.sub(r"[^A-Za-z0-9_.+-]+", "_", model).strip("_.")[:64] or serial
-    run(["mkfs.btrfs", "-f", "-L", label, target], timeout=1800)
-    fs_uuid = run(["blkid", "-s", "UUID", "-o", "value", target]).stdout.strip()
-    if not fs_uuid:
-        raise RuntimeError("已完成格式化，但未能读取文件系统 UUID。")
+    run(["mkfs.btrfs", "-f", "-L", _label(model, serial), target], timeout=1800)
+    fs_uuid = _read_uuid(target, NATIVE)
     record = {"serial": serial, "id": _disk_id(device), "dm": dm,
-              "uuid": fs_uuid, "mode": mode}
+              "uuid": fs_uuid, "mode": NATIVE}
     if vg:
         record["vg"] = vg
     return record, fs_uuid
 
 
-def initialize(var, root, serial, device_name, model, mode, confirm):
+def _format_zoned(device, serial, model, mode, dm, root):
+    """Format the bare zoned device, skipping dm-zoned entirely."""
+    _release_device(device)
+    _drop_dm_zoning(device, dm, root)
+    # by-id path, so the filesystem and its mount survive a reboot with a
+    # different /dev/sdX assignment.
+    target = _disk_id(device)
+    _assert_idle(device)
+    if mode == BTRFS_ZONED:
+        run(["mkfs.btrfs", "-f", "-d", "single", "-m", "single",
+             "-L", _label(model, serial), target], timeout=1800)
+    elif mode == ZONEFS:
+        run(["mkzonefs", "-f", target], timeout=1800)
+    elif mode == XFS_ZONED:
+        run(["mkfs.xfs", "-f", target], timeout=1800)
+    elif mode == F2FS_ZONED:
+        # -m is what makes mkfs.f2fs write zoned metadata; without it the
+        # format is refused on a host-managed device.
+        run(["mkfs.f2fs", "-m", "-f", target], timeout=1800)
+    else:
+        raise ValueError("请选择格式化用途。")
+    run(["udevadm", "settle", "--timeout=10"], check=False)
+    fs_uuid = _read_uuid(target, mode)
+    record = {"serial": serial, "id": target, "uuid": fs_uuid or target,
+              "mode": mode}
+    return record, fs_uuid
+
+
+# ---------------------------------------------------------------------------
+# fnos-xfs: XFS on a plain dm-linear mapping, registered as a fnOS storage space
+#
+# fnOS recognises a storage space by three conditions only (all measured on the
+# box): the block device name starts with "dm-", the device-mapper name starts
+# with "trim_", and the trim database's mount table has a row whose uuid is that
+# dm name.  The filesystem type is never checked.  So an XFS filesystem on one
+# linear target is accepted exactly like the LVM volumes fnOS creates itself,
+# and the host-managed zoned device keeps its zone semantics behind the mapping.
+#
+# Ownership rule.  This module only ever deletes or updates a mount row it can
+# prove is its own: the row's uuid must equal the dm name recorded in
+# volumes.json for that disk.  There is deliberately no "known id range" - the
+# operator can add or delete storage spaces at any time, so an id means nothing
+# on its own.  Refusing to act is always better than deleting a row we cannot
+# prove we own.
+# ---------------------------------------------------------------------------
+
+VOL_PREFIX = "/vol"
+MAPPER_DIR = Path("/dev/mapper")
+DM_NAME_RE = re.compile(r"^trim_[0-9a-f_]+-0$")
+# Verified mount options: noquota keeps XFS from enabling quota on a device
+# fnOS expects to manage, max_open_zones keeps the zone write pointer count
+# within what the drive allows when several files are written at once.
+# xfs 需要 noquota 和区带并发上限；f2fs 在区带上必须用 lfs 模式，它没有
+# max_open_zones 这个参数。
+FNOS_MOUNT_OPTIONS = {
+    FNOS_XFS: "noquota,max_open_zones=128",
+    FNOS_F2FS: "mode=lfs",
+}
+MOUNT_BACKUP_DIR = Path("/tmp")
+MOUNT_BACKUP_KEEP = 3
+
+
+def _db_prefix():
+    """Command prefix that reaches the trim database as the postgres user."""
+    if shutil.which("sudo"):
+        return ["sudo", "-n", "-u", "postgres"]
+    return []
+
+
+def _psql(sql, check=True, timeout=120):
+    """Run one statement on the trim database; return unaligned tuple output."""
+    result = run(_db_prefix() + ["psql", "-d", "trim", "-tAc", sql],
+                 check=False, timeout=timeout)
+    if check and result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError("飞牛存储空间数据库操作失败：{}".format(
+            detail or "psql 返回码 {}".format(result.returncode)))
+    return (result.stdout or "").strip()
+
+
+def trim_db_available():
+    """Read-only probe: can the trim mount table be queried at all?"""
+    try:
+        return _psql("select 1") == "1"
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return False
+
+
+def dm_setup_available():
+    if shutil.which("dmsetup"):
+        return True
+    for directory in ("/sbin", "/usr/sbin", "/bin", "/usr/bin"):
+        if (Path(directory) / "dmsetup").exists():
+            return True
+    return False
+
+
+def _fnos_requirements(tools=None):
+    """Return "" when fnos-xfs can be created here, else the blocking reason."""
+    if not dm_setup_available():
+        return "缺少 dmsetup，无法建立 dm-linear 映射。"
+    try:
+        if _psql("select 1") != "1":
+            return "无法访问飞牛存储空间数据库（psql -d trim 没有返回结果）。"
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        return "无法访问飞牛存储空间数据库：{}。".format(error)
+    return ""
+
+
+def _read_text(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def _is_mounted(mountpoint):
+    """True when mountpoint appears as a mount point in /proc/self/mounts."""
+    try:
+        text = Path("/proc/self/mounts").read_text()
+    except OSError:
+        return False
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) > 1 and fields[1] == mountpoint:
+            return True
+    return False
+
+
+def _mount_source(mountpoint):
+    """Source device of a mount point, or "" when it is not mounted."""
+    try:
+        text = Path("/proc/self/mounts").read_text()
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) > 2 and fields[1] == mountpoint:
+            return fields[0]
+    return ""
+
+
+def _dm_kernel_name(dm):
+    """dm-N for a device-mapper name, or "" when it is not mapped."""
+    try:
+        return os.path.basename(os.path.realpath(str(MAPPER_DIR / dm)))
+    except OSError:
+        return ""
+
+
+def _mount_backup():
+    """Dump the mount table before an INSERT/DELETE; keep the last three."""
+    MOUNT_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = MOUNT_BACKUP_DIR / "smr-mount-backup-{}.sql".format(stamp)
+    with open(path, "wb") as handle:
+        result = subprocess.run(_db_prefix() + ["pg_dump", "-t", "mount", "trim"],
+                                stdout=handle, stderr=subprocess.PIPE, timeout=300)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    if result.returncode or not size:
+        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
+        path.unlink(missing_ok=True)
+        raise RuntimeError("备份 mount 表失败，已中止：{}".format(
+            detail or "pg_dump 没有输出"))
+    os.chmod(path, 0o600)
+    for old in sorted(MOUNT_BACKUP_DIR.glob("smr-mount-backup-*.sql"))[:-MOUNT_BACKUP_KEEP]:
+        old.unlink(missing_ok=True)
+    return str(path)
+
+
+def _mount_rows():
+    """id -> uuid for every row in the trim mount table."""
+    rows = {}
+    for line in _psql("select id, coalesce(uuid, '') from mount order by id").splitlines():
+        if "|" not in line:
+            continue
+        left, right = line.split("|", 1)
+        try:
+            rows[int(left.strip())] = right.strip()
+        except ValueError:
+            continue
+    return rows
+
+
+def _record_mode(entry):
+    try:
+        return normalize_mode(entry.get("mode")) if isinstance(entry, dict) else ""
+    except ValueError:
+        return ""
+
+
+def _fnos_records(var):
+    """serial -> volumes.json entry, restricted to fnos-xfs records.
+
+    Strict on purpose: a broken file must refuse the operation instead of
+    silently reporting that no volume belongs to this app.
+    """
+    result = {}
+    for serial, entry in _volumes_for_ownership(var).items():
+        if _record_mode(entry) == FNOS_XFS:
+            result[str(serial)] = entry
+    return result
+
+
+def _claim_mount_row(var, serial, entry):
+    """Locate the mount row this volumes.json record owns, or prove there is none.
+
+    Returns {"id", "uuid", "drift", "message"} where id is None when no row of
+    ours exists any more.  Raises when the table contradicts the record: a
+    different uuid sits on the recorded id, or two rows carry our dm name.
+    """
+    dm = str(entry.get("dm") or "").strip()
+    if not DM_NAME_RE.match(dm):
+        raise RuntimeError("记录里的 dm 名无效（{}），拒绝修改挂载表。".format(dm or "(空)"))
+    rows = _mount_rows()
+    claimed_elsewhere = set()
+    for other_serial, other in _fnos_records(var).items():
+        if other_serial == serial:
+            continue
+        try:
+            claimed_elsewhere.add(int(other.get("mount_id")))
+        except (TypeError, ValueError):
+            continue
+    recorded = entry.get("mount_id")
+    try:
+        recorded = int(recorded)
+    except (TypeError, ValueError):
+        recorded = None
+
+    # The uuid is the only real identity: it is a random 128-bit name this app
+    # generated, so a row carrying it is ours no matter which id it sits on.
+    # The recorded id may have been reused by another storage space after our
+    # row was deleted, and that must not deadlock cleanup or re-formatting.
+    matches = [row_id for row_id, value in rows.items() if value == dm]
+    if len(matches) > 1:
+        raise RuntimeError(
+            "拒绝修改：mount 表有 {} 行的 uuid 都是 {}，无法确定归属。".format(
+                len(matches), dm))
+    if len(matches) == 1:
+        row_id = matches[0]
+        if row_id in claimed_elsewhere:
+            raise RuntimeError(
+                "拒绝修改：mount 表 id={} 的 uuid 是本应用的 {}，但这个 id 同时被"
+                "另一个盘的记录占用，无法确定归属。".format(row_id, dm))
+        if recorded is not None and row_id == recorded:
+            return {"id": recorded, "uuid": dm, "drift": False, "message": ""}
+        return {"id": row_id, "uuid": dm, "drift": True,
+                "message": "挂载表的 id 与记录不一致（记录 {}，实际 {}），已按 uuid 认定归属。"
+                           .format(recorded, row_id)}
+
+    if recorded is not None and recorded in rows:
+        note = ("记录里的 id={} 现在属于另一个存储空间（uuid={}）；本应用为这块盘"
+                "登记的行已不在表里，不做任何数据库改动。").format(
+                    recorded, rows[recorded] or "(空)")
+    else:
+        note = "挂载表里已经没有本应用的记录行（可能已手动删除），跳过数据库改动。"
+    return {"id": None, "uuid": dm, "drift": False, "message": note}
+
+
+def _delete_mount_row(var, serial, entry):
+    """Delete exactly the row this record owns, after a backup and a re-read."""
+    claim = _claim_mount_row(var, serial, entry)
+    if claim["id"] is None:
+        return {"deleted": 0, "backup": "", "message": claim["message"]}
+    backup = _mount_backup()
+    # psql with -tA prints the RETURNING rows AND the command tag ("DELETE 1"),
+    # so counting output lines reports 2 for a single-row delete.  A CTE keeps
+    # the answer to exactly one unambiguous number.
+    output = _psql("with deleted as (delete from mount where id = {} and uuid = '{}' "
+                   "returning id) select count(*) from deleted".format(
+                       int(claim["id"]), claim["uuid"]))
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    try:
+        deleted = int(lines[-1]) if lines else 0
+    except ValueError:
+        deleted = -1
+    if deleted != 1:
+        raise RuntimeError(
+            "删除 mount 行失败：影响 {} 行（id={}, uuid={}）；备份在 {}。".format(
+                deleted, claim["id"], claim["uuid"], backup))
+    return {"deleted": deleted, "backup": backup, "message": claim["message"]}
+
+
+class MountRowConflict(RuntimeError):
+    """The mount table changed between our SELECT and our INSERT.
+
+    MAX(id)+1 is not atomic, so another writer can take the id first.  The
+    caller changes the mount point and tries again rather than leaving the
+    volume unregistered.
+    """
+
+
+def _is_conflict(text):
+    lowered = str(text or "").lower()
+    return ("duplicate key" in lowered or "unique constraint" in lowered
+            or "重复键" in lowered or "唯一约束" in lowered)
+
+
+def _insert_mount_row(vol_id, dm, comment):
+    """Insert one mount row after proving neither the id nor the uuid is taken."""
+    rows = _mount_rows()
+    if vol_id in rows:
+        raise MountRowConflict("拒绝插入：mount 表 id={} 已被占用（uuid={}）。".format(
+            vol_id, rows[vol_id] or "(空)"))
+    for row_id, value in rows.items():
+        if value == dm:
+            raise MountRowConflict("拒绝插入：mount 表已有 uuid={} 的行（id={}）。".format(
+                dm, row_id))
+    backup = _mount_backup()
+    text = str(comment or "").replace("'", "''")[:128]
+    try:
+        _psql("insert into mount (id, uuid, comment, warn_frsize, stripe_cache_size, "
+              "pool_type) values ({}, '{}', '{}', 10, 4096, 0)".format(
+                  int(vol_id), dm, text))
+    except RuntimeError as error:
+        if _is_conflict(error):
+            raise MountRowConflict("插入 mount 行时被抢占（id={}）：{}".format(
+                vol_id, error))
+        raise
+    check = _mount_rows()
+    if check.get(vol_id) != dm:
+        raise RuntimeError("插入后复核失败：id={} 的 uuid 是 {}，不是 {}。".format(
+            vol_id, check.get(vol_id) or "(空)", dm))
+    return {"backup": backup}
+
+
+def _next_vol_id(rows):
+    """Smallest id above the current maximum whose /vol<id> does not exist."""
+    candidate = (max(rows) if rows else 0) + 1
+    for _ in range(4096):
+        if candidate not in rows and not Path("{}{}".format(VOL_PREFIX, candidate)).exists():
+            return candidate
+        candidate += 1
+    raise RuntimeError("找不到可用的存储空间 id：mount 表与 /vol* 目录都没有空位。")
+
+
+def _dm_name():
+    """Build a dm name in the shape LVM uses for fnOS volumes."""
+    return "trim_" + str(uuid.uuid4()).replace("-", "_") + "-0"
+
+
+def _disk_devno(device):
+    """"major:minor" of a whole disk, as dmsetup prints its targets."""
+    try:
+        name = os.path.basename(os.path.realpath(device))
+    except OSError:
+        return ""
+    return _read_text("/sys/class/block/{}/dev".format(name))
+
+
+def _same_device(token, target, devno):
+    """True when one dmsetup table device (path or major:minor) is our disk."""
+    if not token:
+        return False
+    if token[0] == "/":
+        try:
+            return os.path.realpath(token) == target
+        except OSError:
+            return False
+    return bool(devno) and token == devno
+
+
+def _fnos_stale_mappings(device):
+    """dm names whose whole table is a linear map of this disk.
+
+    A crashed run can leave a trim_* mapping behind.  It would keep the disk
+    busy and leak a device, so it is removed before formatting.  Only mappings
+    named trim_* whose every target is a linear map of this very disk qualify,
+    which cannot match an unrelated device.
+
+    dmsetup table prints "<name>: <start> <len> <target> <args...>" with the
+    device as a path or as major:minor, hence the trailing colon and the devno
+    comparison.
+    """
+    target = os.path.realpath(device)
+    devno = _disk_devno(device)
+    found = []
+    result = run(["dmsetup", "table"], check=False)
+    if result.returncode:
+        return found
+    for line in (result.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        name = fields[0].rstrip(":")
+        if not name.startswith("trim_") or name == "trim_":
+            continue
+        tokens = fields[1:]
+        devices = []
+        index = 0
+        while index < len(tokens):
+            # segment: <start> <length> <target> <dev> <offset>
+            if index + 5 > len(tokens) or tokens[index + 2] != "linear":
+                devices = []
+                break
+            devices.append(tokens[index + 3])
+            index += 5
+        if not devices or index != len(tokens):
+            continue
+        if all(_same_device(item, target, devno) for item in devices):
+            found.append(name)
+    return found
+
+
+def _fnos_teardown(var, serial):
+    """Remove this disk's previous fnos-xfs volume, if volumes.json has one."""
+    entry = _volumes_for_ownership(var).get(serial)
+    if _record_mode(entry) != FNOS_XFS:
+        return None
+    return _fnos_release(var, serial, entry)
+
+
+def _fnos_release(var, serial, entry, dm_override=""):
+    """Delete our row, unmount lazily, drop the mapping, remove the directory.
+
+    The order matters: fnOS's monitor holds a handle on the /vol directory, so
+    the mount table row has to go first, then the lazy unmount, then the dm
+    device - otherwise umount reports EBUSY forever.
+    """
+    dm = str(entry.get("dm") or dm_override or "")
+    mountpoint = str(entry.get("mountpoint") or "")
+    detail = {"serial": serial, "dm": dm, "mount_id": entry.get("mount_id"),
+              "mountpoint": mountpoint, "warnings": [], "row": {},
+              "dm_removed": False, "unmounted": []}
+
+    detail["row"] = _delete_mount_row(var, serial, entry)
+    if detail["row"].get("message"):
+        detail["warnings"].append(detail["row"]["message"])
+
+    mapper = str(MAPPER_DIR / dm) if dm else ""
+    mapper_real = ""
+    if mapper and os.path.exists(mapper):
+        try:
+            mapper_real = os.path.realpath(mapper)
+        except OSError:
+            mapper_real = ""
+    targets = []
+    if mapper_real:
+        targets.extend(_mountpoints(mapper))
+    if mountpoint and mountpoint not in targets:
+        # Only unmount a path that is actually backed by OUR mapping.  A stale
+        # record (its row was deleted elsewhere and the id was reused) must
+        # never unmount somebody else's storage space that happens to sit on
+        # the same path.
+        source = _mount_source(mountpoint)
+        ours = False
+        if source and mapper_real:
+            try:
+                ours = os.path.realpath(source) == mapper_real
+            except OSError:
+                ours = False
+        if ours:
+            targets.append(mountpoint)
+        elif source:
+            detail["warnings"].append(
+                "{} 上挂的是 {}，不是本应用的映射 {}，未卸载。".format(
+                    mountpoint, source, dm or "(空)"))
+    for target in targets:
+        result = run(["umount", "--", target], check=False)
+        if result.returncode:
+            run(["umount", "--lazy", "--", target], check=False)
+        detail["unmounted"].append(target)
+    if targets:
+        # A lazy unmount detaches at once but the kernel needs a moment before
+        # the dm device is released; fnOS also has to notice the row is gone.
+        time.sleep(2.0)
+    still = [target for target in targets if _is_mounted(target)]
+    if still:
+        detail["warnings"].append("仍然挂载：{}".format("、".join(still)))
+
+    if dm and _dm_mapped(dm):
+        for _ in range(10):
+            result = run(["dmsetup", "remove", dm], check=False)
+            if result.returncode == 0:
+                detail["dm_removed"] = True
+                break
+            time.sleep(1.0)
+        if not detail["dm_removed"]:
+            detail["warnings"].append("dmsetup remove {} 失败（设备仍忙）。".format(dm))
+
+    if mountpoint and Path(mountpoint).is_dir():
+        removed = False
+        for _ in range(5):
+            try:
+                os.rmdir(mountpoint)
+                removed = True
+                break
+            except OSError:
+                time.sleep(1.0)
+        if not removed and Path(mountpoint).is_dir():
+            detail["warnings"].append("无法删除目录 {}（非空或仍被占用）。".format(mountpoint))
+
+    detail["forgotten"] = _forget_volume(var, serial)
+    return detail
+
+
+def release_fnos_xfs(var, serial):
+    """Turn one fnos-xfs storage space back into a plain, unmapped disk."""
+    if not isinstance(serial, str) or not serial:
+        raise ValueError("请选择要拆回裸盘的硬盘。")
+    var = Path(var)
+    with open(LOCK_PATH, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entry = _volumes_for_ownership(var).get(serial)
+        if _record_mode(entry) != FNOS_XFS:
+            raise ValueError("这块盘没有本应用创建的飞牛原生空间（fnos-xfs）记录，"
+                             "拒绝改动挂载表。")
+        detail = _fnos_release(var, serial, entry)
+    message = "已把 {} 的飞牛原生空间拆回裸盘。".format(serial)
+    if detail["warnings"]:
+        message += "（{}）".format("；".join(detail["warnings"]))
+    detail["message"] = message
+    return detail
+
+
+def _format_fnos_space(device, serial, model, var, mode=FNOS_XFS):
+    """dm-linear over the whole disk, XFS on it, one row in fnOS's mount table.
+
+    Returns (record, fs_uuid, rollback).  On failure everything this call did
+    is undone before the exception leaves; the returned rollback exists so the
+    caller can also undo the work if writing volumes.json fails afterwards.
+    """
+    _release_device(device)
+    for name in _fnos_stale_mappings(device):
+        run(["dmsetup", "remove", name], check=False)
+    _fnos_teardown(var, serial)
+    # Teardown can leave the disk busy for a moment.
+    for _ in range(10):
+        try:
+            _assert_idle(device)
+            break
+        except RuntimeError:
+            time.sleep(1.0)
+    else:
+        _assert_idle(device)
+
+    disk_id = _disk_id(device)
+    result = run(["blockdev", "--getsz", disk_id], check=False)
+    try:
+        sectors = int((result.stdout or "").strip())
+    except ValueError:
+        sectors = 0
+    if sectors <= 0:
+        raise RuntimeError("读取磁盘扇区数失败：blockdev 返回 {!r}。".format(
+            (result.stdout or "").strip()))
+
+    rows = _mount_rows()
+    vol_id = _next_vol_id(rows)
+    dm = _dm_name()
+    mapper = str(MAPPER_DIR / dm)
+    mountpoint = "{}{}".format(VOL_PREFIX, vol_id)
+    comment = "SMR-{}".format(serial)
+
+    created = {"dm": False, "vol": False, "mounted": False, "row": False}
+
+    def rollback():
+        """Undo every completed step; safe to call more than once."""
+        problems = []
+        if created["row"]:
+            try:
+                _psql("delete from mount where id = {} and uuid = '{}' returning id"
+                      .format(int(vol_id), dm))
+                created["row"] = False
+            except Exception as error:  # rollback must never raise
+                problems.append("回滚删除 mount 行失败：{}".format(error))
+        if created["mounted"]:
+            run(["umount", "--lazy", "--", mountpoint], check=False)
+            created["mounted"] = False
+        if created["vol"]:
+            for _ in range(5):
+                try:
+                    os.rmdir(mountpoint)
+                    created["vol"] = False
+                    break
+                except OSError:
+                    time.sleep(1.0)
+            if created["vol"]:
+                problems.append("回滚未能删除目录 {}".format(mountpoint))
+        if created["dm"]:
+            for _ in range(10):
+                check = run(["dmsetup", "remove", dm], check=False)
+                if check.returncode == 0:
+                    created["dm"] = False
+                    break
+                time.sleep(1.0)
+            if created["dm"]:
+                problems.append("回滚未能移除 dm 映射 {}".format(dm))
+        return problems
+
+    try:
+        run(["dmsetup", "create", dm, "--table",
+             "0 {} linear {} 0".format(sectors, disk_id)])
+        created["dm"] = True
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+        if not os.path.exists(mapper):
+            raise RuntimeError("dmsetup create 已返回，但 {} 不存在。".format(mapper))
+        kernel_name = _dm_kernel_name(dm)
+        zoned = _read_text("/sys/block/{}/queue/zoned".format(kernel_name)) if kernel_name else ""
+        if zoned and zoned != "host-managed":
+            raise RuntimeError(
+                "dm 映射建好后区带信息不对（/sys/block/{}/queue/zoned = {}），已回滚。"
+                .format(kernel_name, zoned))
+
+        if mode == FNOS_F2FS:
+            # -m 是"按区带布局"，缺了它 mkfs.f2fs 会拒绝 host-managed 设备。
+            run(["mkfs.f2fs", "-m", "-f", mapper], timeout=1800)
+        else:
+            run(["mkfs.xfs", "-f", mapper], timeout=1800)
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+        fstype = (run(["blkid", "-o", "value", "-s", "TYPE", mapper],
+                      check=False).stdout or "").strip()
+        expected = "f2fs" if mode == FNOS_F2FS else "xfs"
+        if fstype != expected:
+            raise RuntimeError("格式化后 blkid 报告的类型是 {!r}，不是 {}，已回滚。"
+                               .format(fstype, expected))
+        fs_uuid = _read_uuid(mapper, mode)
+
+        # The INSERT is the last step on purpose: an operator killing the run
+        # (SIGKILL cannot be caught) leaves at most an unmapped device and a
+        # directory, never a mount-table row pointing at a half-made volume.
+        # MAX(id)+1 is not atomic, so a lost race is retried with a new id: the
+        # filesystem lives on the mapping, not on the directory.
+        for attempt in range(3):
+            Path(mountpoint).mkdir(mode=0o755, parents=True, exist_ok=True)
+            created["vol"] = True
+            run(["mount", "-t", expected, "-o", FNOS_MOUNT_OPTIONS[mode],
+                 mapper, mountpoint])
+            created["mounted"] = True
+            if not _is_mounted(mountpoint):
+                raise RuntimeError("挂载命令已返回，但 {} 不在挂载表里。".format(
+                    mountpoint))
+            try:
+                _insert_mount_row(vol_id, dm, comment)
+            except MountRowConflict as conflict:
+                if attempt >= 2:
+                    raise RuntimeError(
+                        "挂载表 id 连续 3 次被抢占，已回滚：{}".format(conflict))
+                run(["umount", "--lazy", "--", mountpoint], check=False)
+                created["mounted"] = False
+                try:
+                    os.rmdir(mountpoint)
+                    created["vol"] = False
+                except OSError:
+                    pass
+                vol_id = _next_vol_id(_mount_rows())
+                mountpoint = "{}{}".format(VOL_PREFIX, vol_id)
+                continue
+            created["row"] = True
+            break
+
+        record = {"mode": mode, "dm": dm, "mount_id": vol_id,
+                  "mountpoint": mountpoint, "uuid": fs_uuid,
+                  "disk": disk_id, "sectors": sectors, "zoned": zoned or ""}
+        return record, fs_uuid, rollback
+    except Exception:
+        rollback()
+        raise
+
+
+def _mount_external(record, model, serial, requested=None):
+    mode = record["mode"]
+    fstype = MOUNT_TYPES.get(mode)
+    if not fstype:
+        return None
+    mountpoint = Path(VOL00) / _mount_name(model, serial, requested)
+    mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
+    if mode == ZONEFS:
+        run(["mount", "-t", fstype, record["id"], str(mountpoint)])
+    else:
+        run(["mount", "-t", fstype, "-U", record["uuid"], str(mountpoint)])
+    record["mountpoint"] = str(mountpoint)
+    return mountpoint
+
+
+def _volume_path(var):
+    return Path(var) / "volumes.json"
+
+
+def _write_volumes(var, data):
+    path = _volume_path(var)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return path
+
+
+def _save_volume_entry(var, serial, fields):
+    """Write one volumes.json entry, keeping every key the caller supplies.
+
+    Deliberately not in config.json: the compiled backend round-trips that file
+    through its own struct, so an unknown key would be dropped on its next
+    write. This sidecar is only read by this module and by automount.py.
+    """
+    path = _volume_path(var)
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data[str(serial)] = fields
+    return _write_volumes(var, data)
+
+
+def _save_volume(var, record, mountpoint):
+    """Remember where an app-managed /vol00 volume is mounted."""
+    return _save_volume_entry(var, record["serial"],
+                              {"mountpoint": str(mountpoint),
+                               "mode": record["mode"],
+                               "id": record["id"],
+                               "uuid": record["uuid"]})
+
+
+def _forget_volume(var, serial):
+    """Drop this disk's volumes.json entry; returns False when there was none."""
+    path = _volume_path(var)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or serial not in data:
+        return False
+    data.pop(serial, None)
+    _write_volumes(var, data)
+    return True
+
+
+def _forget_record(var, serial):
+    """Drop a stale config.json registration for one disk.
+
+    The compiled backend keeps its own disk list there.  A previous native or
+    xfs-zoned registration for the same disk would make the page show two
+    different modes for one disk, so fnos-xfs removes it.  Unrelated fields of
+    config.json are preserved.
+    """
+    path = Path(var) / "config.json"
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    disks = config.get("disks")
+    if not isinstance(disks, list):
+        return False
+    kept = [item for item in disks
+            if not (isinstance(item, dict) and item.get("serial") == serial)]
+    if len(kept) == len(disks):
+        return False
+    config["disks"] = kept
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return True
+
+
+def _refresh_volume_uuid(var, serial, device, entry):
+    """Keep the recorded filesystem UUID in step with the disk.
+
+    Re-formatting changes the UUID, so a stale record would make every later
+    mount-by-UUID fail. After a successful mount the disk is authoritative;
+    write back what blkid reports, ignoring failures (the mount already works).
+    """
+    try:
+        result = run(["blkid", "-s", "UUID", "-o", "value", device], check=False)
+        fresh = (result.stdout or "").strip()
+    except Exception:
+        return
+    if not fresh or fresh == entry.get("uuid"):
+        return
+    # Two records pointing at one filesystem would mount the same disk twice under
+    # different mount points, so never let a refresh steal another record's UUID.
+    try:
+        for other_serial, other in volumes(var).items():
+            if other_serial == serial or not isinstance(other, dict):
+                continue
+            if other.get("uuid") == fresh:
+                print("Refusing to point {} at {}: already recorded for {}."
+                      .format(serial, fresh, other_serial), flush=True)
+                return
+    except Exception as error:
+        print("Could not check {} UUID ownership: {!r}".format(serial, error), flush=True)
+    try:
+        record = dict(entry)
+        record["serial"] = serial
+        record["uuid"] = fresh
+        _save_volume(var, record, str(entry.get("mountpoint") or ""))
+        print("Updated {} filesystem UUID to {}.".format(serial, fresh), flush=True)
+    except Exception as error:
+        print("Could not refresh {} UUID: {!r}".format(serial, error), flush=True)
+
+
+class VolumeRecordError(RuntimeError):
+    """volumes.json exists but cannot be read; that is not "no records"."""
+
+
+def volumes_strict(var):
+    """Read volumes.json and say whether the read worked: (records, error).
+
+    Three outcomes the caller must be able to tell apart:
+      * (dict, "")      - read fine (possibly empty: no records at all)
+      * ({}, "")        - the file does not exist yet
+      * ({}, "...")     - the file exists but cannot be read or parsed
+
+    Only the last one is an error, and it must not be folded into "no records":
+    a corrupt file that reads as empty would make the app claim nothing is its
+    own, which leaves the operator unable to clean up or re-format - and
+    guessing is worse, because the same table may hold other people's storage
+    spaces.
+    """
+    path = _volume_path(var)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}, ""
+    except OSError as error:
+        return {}, "无法读取 {}：{}".format(path, error)
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        return {}, "{} 无法解析：{}".format(path, error)
+    if not isinstance(data, dict):
+        return {}, "{} 的结构不是对象".format(path)
+    return data, ""
+
+
+def _volumes_for_ownership(var):
+    """volumes.json for ownership decisions: a broken file is fatal, not empty.
+
+    Refusing is the only safe answer.  Both branches carry a fix, so the dead
+    end is one edit away from being resolved instead of being a trap.
+    """
+    records, error = volumes_strict(var)
+    if error:
+        raise VolumeRecordError(
+            "{}。为避免误删不属于本应用的存储空间，已停止操作；"
+            "备份后删除该文件即可按物理事实重建登记。".format(error))
+    return records
+
+
+def volumes(var):
+    """Best-effort read for display paths; ownership paths use volumes_strict."""
+    records, error = volumes_strict(var)
+    return records
+
+
+def _device_from_serial(serial):
+    """Find /dev/disk/by-id/ata-*<serial>; the serial is what survives reboots."""
+    by_id = Path("/dev/disk/by-id")
+    try:
+        candidates = sorted(os.listdir(str(by_id)))
+    except OSError:
+        return ""
+    for name in candidates:
+        if not name.startswith("ata-") or not name.endswith(serial):
+            continue
+        if len(name) > len(serial) and name[-len(serial) - 1] not in "-_":
+            continue
+        path = by_id / name
+        try:
+            if path.exists():
+                return str(path)
+        except OSError:
+            continue
+    return ""
+
+
+def _mount_fnos_locked(var, serial, entry, action):
+    """Re-attach one fnos-xfs volume: rebuild the mapping, then mount it.
+
+    Called with the record already read.  The dm mapping is not LVM, so nothing
+    else recreates it after a reboot; this is the same step automount.py runs at
+    boot, made available from the page so a failed boot mount can be retried
+    without rebooting.
+    """
+    with open(LOCK_PATH, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        dm = str(entry.get("dm") or "")
+        mountpoint = str(entry.get("mountpoint") or "")
+        if not DM_NAME_RE.match(dm):
+            raise ValueError("这块盘的飞牛原生空间记录里没有有效的 dm 名，拒绝挂载。")
+        if not mountpoint.startswith(VOL_PREFIX):
+            raise ValueError("这块盘的记录里没有有效的 /vol<id> 挂载点，拒绝挂载。")
+        if action != "mount":
+            raise ValueError("飞牛原生空间的挂载点由飞牛管理；"
+                             "要释放请用「拆回裸盘」。")
+        mapper = str(MAPPER_DIR / dm)
+        if _is_mounted(mountpoint):
+            return {"serial": serial, "action": "mount", "mountpoint": mountpoint,
+                    "message": "已经挂载在 {}。".format(mountpoint)}
+        if not _dm_mapped(dm):
+            disk = str(entry.get("disk") or "")
+            if not disk or not os.path.exists(disk):
+                disk = _device_from_serial(serial)
+            if not disk:
+                raise RuntimeError("找不到序列号为 {} 的磁盘，无法重建 dm 映射。".format(serial))
+            try:
+                sectors = int(entry.get("sectors") or 0)
+            except (TypeError, ValueError):
+                sectors = 0
+            if sectors <= 0:
+                probe = run(["blockdev", "--getsz", disk], check=False)
+                try:
+                    sectors = int((probe.stdout or "").strip())
+                except ValueError:
+                    sectors = 0
+            if sectors <= 0:
+                raise RuntimeError("读不到磁盘扇区数，无法重建 dm 映射。")
+            run(["dmsetup", "create", dm, "--table",
+                 "0 {} linear {} 0".format(sectors, disk)])
+            run(["udevadm", "settle", "--timeout=10"], check=False)
+            if not os.path.exists(mapper):
+                raise RuntimeError("dmsetup create 已返回，但 {} 不存在。".format(mapper))
+        Path(mountpoint).mkdir(mode=0o755, parents=True, exist_ok=True)
+        result = run(["mount", "-o", FNOS_MOUNT_OPTIONS, mapper, mountpoint],
+                     check=False)
+        if result.returncode:
+            raise RuntimeError("挂载失败：{}".format(
+                (result.stderr or result.stdout or "").strip()))
+        if not _is_mounted(mountpoint):
+            raise RuntimeError("挂载命令已返回，但没有在挂载表里看到 {}。".format(mountpoint))
+        return {"serial": serial, "action": "mount", "mountpoint": mountpoint,
+                "message": "已挂载到 {}。".format(mountpoint)}
+
+
+def mount_external(var, serial, action="mount"):
+    """Mount or unmount an app-managed bare-zoned volume.
+
+    The compiled backend only mounts dm-zoned + Btrfs, so an xfs-zoned, zonefs
+    or btrfs-zoned volume has to be handled here: its record has no dm mapping
+    at all. The mount point written at format time lives in volumes.json.
+    """
+    if not isinstance(serial, str) or not serial:
+        raise ValueError("请选择要挂载的硬盘。")
+    if action not in {"mount", "unmount"}:
+        raise ValueError("挂载动作无效。")
+    entry = volumes(var).get(serial)
+    if not isinstance(entry, dict):
+        # A disk that fnOS mounted by itself has no record here.  Unmounting it
+        # is still a legitimate request (the page offers it), so do that by
+        # looking the mount points up from the serial instead of refusing.
+        if action == "unmount":
+            return _unmount_unrecorded(var, serial)
+        raise ValueError("没有这块盘的外置卷记录，请先格式化或登记此挂载。")
+    mode = normalize_mode(entry.get("mode"))
+    if mode == FNOS_XFS:
+        return _mount_fnos_locked(var, serial, entry, action)
+    fstype = MOUNT_TYPES.get(mode)
+    if not fstype:
+        raise ValueError("只有外置盘格式（btrfs-zoned / zonefs / xfs-zoned）"
+                         "可以在本应用里挂载。")
+    device = str(entry.get("id") or "")
+    if not device:
+        raise ValueError("登记里没有设备路径，请重新格式化。")
+
+    with open(LOCK_PATH, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mounted = _mountpoints(device)
+        if action == "unmount":
+            for mountpoint in mounted:
+                result = run(["umount", "--", mountpoint], check=False)
+                if result.returncode:
+                    run(["umount", "--lazy", "--", mountpoint])
+            left = _mountpoints(device)
+            if left:
+                raise RuntimeError("卸载失败：{} 仍在挂载。".format("、".join(left)))
+            return {"serial": serial, "action": "unmount", "mountpoint": "",
+                    "message": "已卸载 {} 的外置卷。".format(serial)}
+        if mounted:
+            return {"serial": serial, "action": "mount",
+                    "mountpoint": mounted[0],
+                    "message": "已经挂载在 {}。".format(mounted[0])}
+        mountpoint = str(entry.get("mountpoint") or (Path(VOL00) / serial))
+        target = Path(mountpoint)
+        target.mkdir(mode=0o755, parents=True, exist_ok=True)
+        if mode == ZONEFS:
+            result = run(["mount", "-t", fstype, device, str(target)], check=False)
+        else:
+            # 优先用登记里的文件系统 UUID：by-id 路径会随设备名漂移，UUID 更稳。
+            # 但 UUID 会因为重新格式化而变化，登记过期时不能就此失败——回退到
+            # 直接按设备路径挂，并把新 UUID 写回登记，避免用户卡在"登记永远对不上"。
+            fs_uuid = str(entry.get("uuid") or "")
+            result = None
+            if fs_uuid:
+                result = run(["mount", "-t", fstype, "-U", fs_uuid, str(target)],
+                             check=False)
+            if result is None or result.returncode:
+                if fs_uuid:
+                    print("Mount by UUID {} failed, falling back to {}."
+                          .format(fs_uuid, device), flush=True)
+                result = run(["mount", "-t", fstype, device, str(target)],
+                             check=False)
+        if result.returncode:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError("挂载失败：{}。{}".format(
+                mountpoint, detail or "mount 返回码 {}".format(result.returncode)))
+        # 挂载后按实际挂载表复核，避免"命令返回成功但没挂上"被当成成功。
+        if not _mountpoints(device):
+            raise RuntimeError("挂载命令已返回，但没有在挂载表里看到 {}。"
+                               .format(mountpoint))
+        _refresh_volume_uuid(var, serial, device, entry)
+        return {"serial": serial, "action": "mount", "mountpoint": mountpoint,
+                "message": "已挂载到 {}。".format(mountpoint)}
+
+
+def _by_id_for_serial(serial):
+    """Path of /dev/disk/by-id/ata-*_<serial>, or "" when the disk is absent."""
+    if not isinstance(serial, str) or not serial:
+        return ""
+    try:
+        entries = sorted(Path("/dev/disk/by-id").iterdir())
+    except OSError:
+        return ""
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("ata-") or "-part" in name:
+            continue
+        if name.rsplit("_", 1)[-1] == serial:
+            return str(entry)
+    return ""
+
+
+def _unmount_unrecorded(var, serial):
+    """Unmount a volume that has no record of its own.
+
+    Only touch mount points that really belong to this serial: the device is
+    resolved through /dev/disk/by-id, and the mount list is read from the
+    kernel rather than from memory.
+    """
+    by_id = _by_id_for_serial(serial)
+    if not by_id:
+        raise ValueError("找不到序列号为 {} 的硬盘。".format(serial))
+    with open(LOCK_PATH, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mountpoints = _mountpoints(by_id)
+        if not mountpoints:
+            return {"serial": serial, "action": "unmount", "mountpoint": "",
+                    "message": "{} 本来就没有挂载。".format(serial)}
+        for mountpoint in mountpoints:
+            result = run(["umount", "--", mountpoint], check=False)
+            if result.returncode:
+                run(["umount", "--lazy", "--", mountpoint])
+        left = _mountpoints(by_id)
+        if left:
+            raise RuntimeError("卸载失败：{} 仍在挂载。".format("、".join(left)))
+        return {"serial": serial, "action": "unmount", "mountpoint": "",
+                "message": "已卸载 {}（未登记的外置卷）。".format(serial)}
+
+
+def adopt_external(var, serial):
+    """Register a volume that is already mounted but has no record of its own.
+
+    fnOS mounts disks it discovers by itself under /vol00/<model>, and nothing
+    writes a record for those, so the page can only show them and offer no
+    action.  Adopting reads the facts back from the machine - filesystem type,
+    filesystem UUID and the current mount point - and writes exactly the record
+    a format would have written, which makes the volume manageable afterwards.
+
+    Nothing is mounted, formatted or unmounted here: the volume is already in
+    the state being recorded.
+    """
+    if not isinstance(serial, str) or not serial:
+        raise ValueError("请选择要登记的硬盘。")
+
+    by_id = _by_id_for_serial(serial)
+    if not by_id:
+        raise ValueError("找不到序列号为 {} 的硬盘。".format(serial))
+
+    known = volumes(var)
+    if isinstance(known.get(serial), dict):
+        raise ValueError("这块盘已经有登记了，无需重复登记。")
+
+    fstype = (run(["blkid", "-s", "TYPE", "-o", "value", by_id],
+                  check=False).stdout or "").strip()
+    mode = BARE_FSTYPES.get(fstype)
+    if not mode:
+        raise ValueError("{} 上的文件系统是 {!r}，只支持 {}，无法登记。".format(
+            serial, fstype or "未知",
+            "、".join(sorted(BARE_FSTYPES))))
+
+    with open(LOCK_PATH, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mountpoints = _mountpoints(by_id)
+        prefix = str(VOL00) + "/"
+        usable = [path for path in mountpoints if path.startswith(prefix)]
+        if not usable:
+            raise ValueError(
+                "{} 当前没有挂在 {} 下的挂载点，无法登记。".format(serial, VOL00))
+        if len(usable) > 1:
+            raise ValueError("{} 有多个挂载点（{}），请先清理到只剩一个。".format(
+                serial, "、".join(usable)))
+        fs_uuid = (run(["blkid", "-s", "UUID", "-o", "value", by_id],
+                       check=False).stdout or "").strip()
+        record = {"serial": serial, "id": by_id, "mode": mode, "uuid": fs_uuid}
+        _save_volume(var, record, usable[0])
+        return {"serial": serial, "action": "adopt", "mountpoint": usable[0],
+                "mode": mode,
+                "message": "已登记 {}（{}，挂在 {}）。".format(
+                    serial, mode, usable[0])}
+
+
+def _mount_name(model, serial, requested=None):
+    """Pick the directory under /vol00 for an external volume.
+
+    The model alone is not unique: two HC620 drives of the same part number
+    would fight over one directory, and the second mount would either fail or
+    shadow the first. The serial number is the only stable identity, so it is
+    always part of the name. A caller supplied name wins when it is usable.
+    """
+    if requested:
+        cleaned = re.sub(r"[^A-Za-z0-9_.+-]+", "_", requested).strip("_.")
+        if cleaned:
+            return cleaned
+    stem = re.sub(r"[^A-Za-z0-9_.+-]+", "_", model or "").strip("_.")
+    return "{}_{}".format(stem, serial) if stem else serial
+
+
+def remount_volume(var, serial, requested=None):
+    """把一个外置卷挂到 /vol00 下另一个目录名。
+
+    用户可能不满意自动起的名字（型号_序列号），也可能想把盘挪到自己习惯的路径。
+    只对 /vol00 外置卷有意义：飞牛原生空间挂在 /vol<n>，名字由飞牛决定。
+
+    步骤：卸下当前挂载点 -> 按新名字重新挂载 -> 更新 volumes.json。
+    任一步失败都会把记录恢复成原样，不会留下“记录说在某处、实际没挂”的状态。
+    """
+    if not isinstance(serial, str) or not serial:
+        raise ValueError("缺少硬盘序列号。")
+    records, error = volumes_strict(var)
+    if error:
+        raise ValueError(error)
+    record = records.get(serial)
+    if not isinstance(record, dict):
+        raise ValueError("这块盘没有卷记录，无法修改挂载点。")
+    mode = normalize_mode(record.get("mode"))
+    if mode not in MOUNT_TYPES:
+        raise ValueError("只有外置卷（btrfs/zonefs/xfs/f2fs）可以修改挂载点；"
+                         "飞牛空间挂载点由飞牛决定。")
+    original = str(record.get("mountpoint") or "")
+
+    model = ""
+    device = record.get("id") or record.get("disk") or ""
+    if device:
+        try:
+            name = os.path.basename(os.path.realpath(device))
+            model = Path("/sys/block/{}/device/model".format(name)).read_text().strip()
+        except OSError:
+            model = ""
+
+    if original and os.path.ismount(original):
+        result = run(["umount", original], check=False)
+        if result.returncode:
+            raise RuntimeError("卸载 {} 失败：{}".format(
+                original, (result.stderr or "").strip() or result.returncode))
+
+    try:
+        mountpoint = _mount_external(record, model, serial, requested)
+        if mountpoint is None:
+            raise RuntimeError("该卷类型不支持外置挂载。")
+    except Exception:
+        if original:
+            try:
+                _mount_external(dict(record, mode=mode), model, serial,
+                                Path(original).name)
+            except Exception:
+                pass
+        raise
+
+    record["mountpoint"] = str(mountpoint)
+    records[serial] = record
+    _write_volumes(var, records)
+    # 旧的挂载点目录可能只剩一个空壳，留着会让 /vol00 里出现一批看不出归属的
+    # 目录。只删空目录：里面还有东西就说明不是我们该动的。
+    if original and original != str(mountpoint):
+        try:
+            os.rmdir(original)
+        except OSError:
+            pass
+    return {"serial": serial, "mountpoint": str(mountpoint),
+            "message": "已把 {} 挂到 {}".format(serial, mountpoint)}
+
+
+def initialize(var, root, serial, device_name, model, mode, confirm,
+               mount_name=None):
     if not isinstance(serial, str) or not serial or confirm != serial:
         raise ValueError("请准确输入所选硬盘的完整序列号。")
-    if mode not in {"native", "external"}:
+    mode = normalize_mode(mode)
+    choice = {item["id"]: item for item in format_options()["modes"]}.get(mode)
+    if choice is None:
         raise ValueError("请选择格式化用途。")
+    if not choice["available"]:
+        raise ValueError(choice["reason"] or "所选格式化方式当前不可用。")
     device = _selected_device(device_name, serial)
     dm = f"SMR_{serial}"
     var, root = Path(var), Path(root)
 
-    with open("/run/smr-manager.lock", "a") as lock:
+    with open(LOCK_PATH, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         journal_path = _journal(var, serial, "running", "按页面选中的设备重建存储")
+        rollback = None
         try:
-            record, fs_uuid = _format_device(device, serial, model, mode, dm, root)
-            _save_record(var, record)
-            if mode == "external":
-                mount_name = re.sub(r"[/\x00]+", "_", model).strip() or serial
-                mountpoint = Path("/vol00") / mount_name
-                mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
-                run(["mount", "-t", "btrfs", "-U", fs_uuid, str(mountpoint)])
+            if mode == NATIVE:
+                record, fs_uuid = _format_native(device, serial, model, mode, dm, root)
+            elif mode in FNOS_MODES:
+                record, fs_uuid, rollback = _format_fnos_space(
+                    device, serial, model, var, mode)
+            else:
+                record, fs_uuid = _format_zoned(device, serial, model, mode, dm, root)
+            if mode in FNOS_MODES:
+                # A fnOS storage space is not a /vol00 volume, and the compiled
+                # backend must not keep its own registration for this disk.
+                _forget_record(var, serial)
+                _save_volume_entry(var, serial, {
+                    "mountpoint": record["mountpoint"],
+                    "mode": record["mode"],
+                    "mount_id": record["mount_id"],
+                    "dm": record["dm"],
+                    "uuid": record["uuid"],
+                    "disk": record["disk"],
+                    "sectors": record["sectors"]})
+                message = ("已按所选设备重建 {} 的存储，并登记为飞牛存储空间 {}"
+                           "（映射 {}）。").format(
+                               serial, record["mountpoint"], record["dm"])
+            else:
+                _save_record(var, record)
+                message = f"已按所选设备重建 {serial} 的存储。"
+                if mode != NATIVE:
+                    mountpoint = _mount_external(record, model, serial, mount_name)
+                    if mountpoint is not None:
+                        _save_volume(var, record, mountpoint)
+                        message = "已按所选设备重建 {} 的存储，并挂载到 {}。".format(
+                            serial, mountpoint)
             _archive_failed(var, serial)
             journal_path.unlink(missing_ok=True)
             return {"serial": serial, "mode": mode,
-                    "message": f"已按所选设备重建 {serial} 的存储。"}
+                    "mountpoint": record.get("mountpoint", ""),
+                    "message": message}
         except Exception as error:
+            if rollback is not None:
+                try:
+                    problems = rollback()
+                except Exception as rollback_error:  # never hide the real error
+                    problems = ["回滚本身失败：{}".format(rollback_error)]
+                detail = "{}（回滚：{}）".format(error, "；".join(problems)) if problems \
+                    else "{}（已回滚本次操作）".format(error)
+                journal_path.unlink(missing_ok=True)
+                _journal(var, serial, "failed", "初始化中断", detail)
+                raise RuntimeError(detail) from error
             journal_path.unlink(missing_ok=True)
             _journal(var, serial, "failed", "初始化中断", str(error))
             raise

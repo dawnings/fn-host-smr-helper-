@@ -8,9 +8,66 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 
 PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+
+# A probe schedules libata EH on the port, and EH is serialised per AHCI host.
+# Repeated probes therefore hammer one controller: every attempt issues a fresh
+# COMRESET, which is both an electrical transient on a shared supply and a
+# stall for the error handling of every sibling port.  Keep probes apart and
+# stop hammering a controller that keeps coming back empty.
+MIN_INTERVAL = 20.0
+MAX_CONSECUTIVE = 3
+COOLDOWN = 300.0
+
+
+def _load_state(path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_state(path, data):
+    staged = path.with_name(path.name + ".tmp")
+    staged.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    os.replace(staged, path)
+
+
+def _guard(state, controller, now):
+    entry = state.get(controller) or {}
+    last = float(entry.get("last_attempt") or 0)
+    if now - last < MIN_INTERVAL:
+        raise ValueError(
+            "同一控制器刚探测过，请等待 {:.0f} 秒后再试；连续复位会加重链路负担。".format(
+                MIN_INTERVAL - (now - last)))
+    failures = int(entry.get("failures") or 0)
+    last_failure = float(entry.get("last_failure") or 0)
+    if failures >= MAX_CONSECUTIVE and now - last_failure < COOLDOWN:
+        raise ValueError(
+            "该控制器已连续 {} 次未发现设备，探测暂停 {:.0f} 秒，"
+            "避免反复复位影响同控制器上的其他硬盘。".format(
+                failures, COOLDOWN - (now - last_failure)))
+
+
+def _record(path, controller, now, ok):
+    # Bookkeeping must never turn a successful probe into a failure.
+    try:
+        state = _load_state(path)
+        entry = state.get(controller) or {}
+        entry["last_attempt"] = now
+        if ok:
+            entry["failures"] = 0
+        else:
+            entry["failures"] = int(entry.get("failures") or 0) + 1
+            entry["last_failure"] = now
+        state[controller] = entry
+        _save_state(path, state)
+    except OSError:
+        pass
 
 
 def ports(sysfs):
@@ -51,6 +108,10 @@ def identify(root, var, sysfs, port_id):
         if port is None or port["occupied"] or loaded.exists():
             raise ValueError("端口已枚举设备、端口已变化，或兼容模块正被占用。")
 
+        attempts = var / "identify-attempts.json"
+        now = time.time()
+        _guard(_load_state(attempts), port["controller"], now)
+
         backend = [str(root / "bin/smr-manager"), "--root", str(root), "--var", str(var)]
         abi = json.loads(subprocess.check_output(backend + ["--check-kprobe-abi"], timeout=10))
         fis = abi.get("fis", {})
@@ -86,6 +147,7 @@ def identify(root, var, sysfs, port_id):
             "ahci_fis=1", "observe_only=0", "normal_retry=0",
         ], capture_output=True, text=True)
         if result.returncode:
+            _record(attempts, port["controller"], now, False)
             raise ValueError(f"兼容模块无法探测该端口：{result.stderr.strip()}")
         try:
             params = loaded / "parameters"
@@ -96,6 +158,7 @@ def identify(root, var, sysfs, port_id):
                 if port["ata"] in disk.resolve().parts and (disk / "queue/zoned").is_file():
                     if (disk / "queue/zoned").read_text().strip() == "host-managed":
                         disks.append(disk.name)
+            _record(attempts, port["controller"], now, evidence or bool(disks))
             return {"evidence": evidence, "disks": sorted(disks), "port": port_id}
         finally:
             subprocess.run(["rmmod", "smr_sata"], check=True)

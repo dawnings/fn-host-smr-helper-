@@ -1,18 +1,103 @@
 #!/bin/sh
-set -eu
-case ${1:-} in ''|*[!A-Za-z0-9._+-]*) exit 1;; esac
+# /etc/kernel/postinst.d hook: rebuild smr_policy for the kernel being installed.
+#
+# Runs under the kernel package's postinst, next to zz-update-initramfs (this
+# hook sorts earlier, so the module exists before the initramfs is generated).
+# It must never fail the kernel package: every skip or build failure is logged
+# to stderr and to a log file, and exits 0. The one exception is an invalid
+# argument, which means the hook was invoked incorrectly.
+set -u
+
+kver=${1:-}
+case $kver in
+	''|*[!A-Za-z0-9._+-]*) echo "smr-manager: kernel-postinst got an invalid kernel version: '$kver'" >&2; exit 1;;
+esac
+
+log=/var/log/smr-manager/kernel-postinst.log
+if ! mkdir -p /var/log/smr-manager 2>/dev/null; then
+	log=/dev/null
+fi
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown-time; }
+warn() {
+	printf '%s smr_policy[%s]: %s\n' "$(stamp)" "$kver" "$*" | tee -a "$log" >&2
+}
+note() {
+	printf '%s smr_policy[%s]: %s\n' "$(stamp)" "$kver" "$*" >>"$log" 2>/dev/null || true
+}
+
+# No controller policy configured: this is the normal "feature unused" state.
 [ -r /etc/smr-manager/controllers ] || exit 0
-[ -d "/lib/modules/$1/build" ] || exit 0
+
 root=/usr/src/smr-manager
-[ -f "$root/smr_policy.c" ] || exit 0
-cache="/var/cache/smr-manager/modules/$1"
-mkdir -p "$cache"
-cp "$root/Makefile" "$root/smr_policy.c" "$root/smr_sata.c" "$cache/"
+if [ ! -f "$root/Makefile" ] || [ ! -f "$root/smr_policy.c" ] || [ ! -f "$root/smr_sata.c" ]; then
+	warn "module sources missing under $root; smr_policy was not rebuilt for $kver (controller policy and compat identification unavailable until the app package is reinstalled)"
+	exit 0
+fi
+
+# Headers are kernel specific and may legitimately be absent. Do not fail the
+# kernel install, but never skip silently: without this message the user cannot
+# tell why the controller policy stopped working after a kernel upgrade.
+if [ ! -d "/lib/modules/$kver/build" ]; then
+	warn "linux-headers-$kver is not installed (/lib/modules/$kver/build missing); smr_policy was not rebuilt for $kver. Install the matching headers and re-run 'update-initramfs -u -k $kver' for the controller policy to work again"
+	exit 0
+fi
+
 compiler=gcc
-command -v "$compiler" >/dev/null || compiler=gcc-12
-make -C "/lib/modules/$1/build" "M=$cache" "CC=$compiler" modules
-release=$(modinfo -F vermagic "$cache/smr_policy.ko")
-[ "${release%% *}" = "$1" ] || exit 1
-install -D -m 644 "$cache/smr_policy.ko" "/lib/modules/$1/updates/smr-manager/smr_policy.ko"
-depmod -a "$1"
-update-initramfs -u -k "$1"
+if ! command -v "$compiler" >/dev/null 2>&1; then
+	compiler=gcc-12
+fi
+if ! command -v "$compiler" >/dev/null 2>&1; then
+	warn "neither gcc nor gcc-12 is available; smr_policy was not rebuilt for $kver"
+	exit 0
+fi
+
+cache="/var/cache/smr-manager/modules/$kver"
+if ! mkdir -p "$cache"; then
+	warn "cannot create $cache; smr_policy was not rebuilt for $kver"
+	exit 0
+fi
+if ! cp -f "$root/Makefile" "$root/smr_policy.c" "$root/smr_sata.c" "$cache/"; then
+	warn "cannot copy module sources to $cache; smr_policy was not rebuilt for $kver"
+	exit 0
+fi
+
+build_log="$cache/build.log"
+rm -f "$build_log"
+if ! make -C "/lib/modules/$kver/build" "M=$cache" "CC=$compiler" modules >>"$build_log" 2>&1; then
+	warn "module build failed for $kver; see $build_log. Controller policy unavailable until the build is fixed"
+	exit 0
+fi
+
+ko="$cache/smr_policy.ko"
+if [ ! -f "$ko" ]; then
+	warn "build finished but $ko is missing; smr_policy was not installed for $kver"
+	exit 0
+fi
+
+vermagic=$(modinfo -F vermagic "$ko" 2>/dev/null | awk '{print $1}')
+if [ "$vermagic" != "$kver" ]; then
+	warn "built module vermagic '$vermagic' does not match kernel '$kver'; refusing to install it and keeping the running system untouched"
+	exit 0
+fi
+
+if ! install -D -m 644 "$ko" "/lib/modules/$kver/updates/smr-manager/smr_policy.ko"; then
+	warn "cannot install smr_policy.ko into /lib/modules/$kver; controller policy unavailable"
+	exit 0
+fi
+
+if command -v depmod >/dev/null 2>&1; then
+	depmod -a "$kver" >>"$build_log" 2>&1 || warn "depmod -a $kver failed; module dependency resolution may be incomplete"
+else
+	warn "depmod is not available; smr_policy.ko was installed but module dependencies were not updated"
+fi
+
+if command -v update-initramfs >/dev/null 2>&1; then
+	if ! update-initramfs -u -k "$kver" >>"$build_log" 2>&1; then
+		warn "update-initramfs -u -k $kver failed; smr_policy.ko is installed but the initramfs still lacks the controller policy"
+	fi
+else
+	warn "update-initramfs is not available; smr_policy.ko was installed but the initramfs was not refreshed"
+fi
+
+note "smr_policy.ko installed for $kver"
+exit 0

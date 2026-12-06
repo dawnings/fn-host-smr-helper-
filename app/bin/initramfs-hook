@@ -1,10 +1,43 @@
 #!/bin/sh
+# initramfs-tools hook: ship the controller policy file plus the smr_policy module
+# that matches the kernel this initramfs is being built for.
+#
+# $version is the kernel the initramfs is generated for, which is NOT necessarily
+# the running kernel (update-initramfs -k <ver>, or a kernel package install).
+# A module is therefore resolved per $version and added only when that exact
+# module exists: we never hand an initramfs a module built for another kernel,
+# and a module that is missing (headers not installed, build failed) must not
+# abort initramfs generation for the user's kernel.
 set -e
+
 PREREQ=""
 case "$1" in prereqs) echo "$PREREQ"; exit 0;; esac
+
 . /usr/share/initramfs-tools/hook-functions
+
 [ -r /etc/smr-manager/controllers ] || exit 0
+
+: "${version:=$(uname -r)}"
+
+# True when a module for this exact kernel version exists in /lib/modules/$version.
+# Matching by file also covers compressed modules (smr_policy.ko.xz/.zst).
+module_for_version() {
+	find "/lib/modules/$version" -maxdepth 7 \
+		\( -name "$1.ko" -o -name "$1.ko.*" \) -print 2>/dev/null | grep -q .
+}
+
+if ! module_for_version smr_policy; then
+	echo "WARNING: no smr_policy module for kernel $version; controller NCQ/DMA policy is not included in this initramfs and stays inactive until the module is rebuilt." >&2
+	exit 0
+fi
+
 mkdir -p "$DESTDIR/etc/smr-manager"
 cp /etc/smr-manager/controllers "$DESTDIR/etc/smr-manager/controllers"
-manual_add_modules libata
+
 manual_add_modules smr_policy
+
+if module_for_version libata; then
+	manual_add_modules libata
+fi
+
+exit 0
