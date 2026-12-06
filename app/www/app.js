@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.1.35';
+  const PACKAGE_VERSION = '0.1.36';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;

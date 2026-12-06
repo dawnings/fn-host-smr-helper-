@@ -695,14 +695,17 @@ def _record_mode(entry):
 
 
 def _fnos_records(var):
-    """serial -> volumes.json entry, restricted to fnos-xfs records.
+    """serial -> volumes.json entry, restricted to fnOS space records.
+
+    两种飞牛空间（XFS / F2FS）都算：只认 XFS 会让 f2fs 空间的归属、挂载点登记
+    和拆除全部失效。
 
     Strict on purpose: a broken file must refuse the operation instead of
     silently reporting that no volume belongs to this app.
     """
     result = {}
     for serial, entry in _volumes_for_ownership(var).items():
-        if _record_mode(entry) == FNOS_XFS:
+        if _record_mode(entry) in FNOS_MODES:
             result[str(serial)] = entry
     return result
 
@@ -908,9 +911,13 @@ def _fnos_stale_mappings(device):
 
 
 def _fnos_teardown(var, serial):
-    """Remove this disk's previous fnos-xfs volume, if volumes.json has one."""
+    """Remove this disk's previous fnOS space (XFS or F2FS), if there is one.
+
+    必须两种都拆：只认 XFS 的话，重新格式化一块 f2fs 空间不会先清理旧记录，
+    挂载表里就会多出一行指向已废弃 dm 的僵尸登记。
+    """
     entry = _volumes_for_ownership(var).get(serial)
-    if _record_mode(entry) != FNOS_XFS:
+    if _record_mode(entry) not in FNOS_MODES:
         return None
     return _fnos_release(var, serial, entry)
 
@@ -1000,16 +1007,21 @@ def _fnos_release(var, serial, entry, dm_override=""):
 
 
 def release_fnos_xfs(var, serial):
-    """Turn one fnos-xfs storage space back into a plain, unmapped disk."""
+    """Turn one fnOS storage space (XFS or F2FS) back into a plain disk.
+
+    名字里的 xfs 是历史原因（最初只支持 XFS），实际两种飞牛空间都要能拆。
+    早先这里只认 FNOS_XFS，导致 f2fs 空间在界面上根本拆不掉：拆除被拒，用户
+    再格式化时只能新建一个空间，于是同一块盘在挂载表里留下两行。
+    """
     if not isinstance(serial, str) or not serial:
         raise ValueError("请选择要拆回裸盘的硬盘。")
     var = Path(var)
     with open(LOCK_PATH, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         entry = _volumes_for_ownership(var).get(serial)
-        if _record_mode(entry) != FNOS_XFS:
-            raise ValueError("这块盘没有本应用创建的飞牛原生空间（fnos-xfs）记录，"
-                             "拒绝改动挂载表。")
+        mode = _record_mode(entry)
+        if mode not in FNOS_MODES:
+            raise ValueError("这块盘没有本应用创建的飞牛空间记录，拒绝改动挂载表。")
         detail = _fnos_release(var, serial, entry)
     message = "已把 {} 的飞牛原生空间拆回裸盘。".format(serial)
     if detail["warnings"]:
@@ -1456,12 +1468,15 @@ def mount_external(var, serial, action="mount"):
             return _unmount_unrecorded(var, serial)
         raise ValueError("没有这块盘的外置卷记录，请先格式化或登记此挂载。")
     mode = normalize_mode(entry.get("mode"))
-    if mode == FNOS_XFS:
+    # 两种飞牛空间都由 _mount_fnos_locked 处理（重建 dm 映射再挂载）。
+    # 这里只认 FNOS_XFS 的话，fnos-f2fs 会落到下面的外置卷分支然后报错，
+    # 表现为「飞牛空间（F2FS）在应用里点挂载没反应」。
+    if mode in FNOS_MODES:
         return _mount_fnos_locked(var, serial, entry, action)
     fstype = MOUNT_TYPES.get(mode)
     if not fstype:
-        raise ValueError("只有外置盘格式（btrfs-zoned / zonefs / xfs-zoned）"
-                         "可以在本应用里挂载。")
+        raise ValueError("只有外置盘格式（btrfs-zoned / zonefs / xfs-zoned / "
+                         "f2fs-zoned）可以在本应用里挂载。")
     device = str(entry.get("id") or "")
     if not device:
         raise ValueError("登记里没有设备路径，请重新格式化。")

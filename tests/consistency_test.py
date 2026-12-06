@@ -118,6 +118,23 @@ for path, label in (("bin/force_initialize.py", "force_initialize"),
 check("没有地方直接把 FNOS_MOUNT_OPTIONS 当字符串用", not bad, "; ".join(bad))
 
 print()
+print("== 不得只认单一 FNOS 模式 ==")
+# 踩过四次：release / teardown / records / mount_external 都写过
+# "if mode == FNOS_XFS"，于是 fnos-f2fs 的拆除、清理、归属、挂载全部失效，
+# 且不会有任何报错提示。所有模式判断都必须用 in FNOS_MODES。
+single_mode = []
+for path in ("bin/force_initialize.py", "bin/automount.py", "bin/reconcile.py"):
+    for number, line in enumerate(read(path).splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if "== FNOS_XFS" in line or "!= FNOS_XFS" in line:
+            single_mode.append("{}:{} {}".format(path, number, stripped))
+        if "=== FNOS_XFS" in line:
+            single_mode.append("{}:{} {}".format(path, number, stripped))
+check("没有只认 FNOS_XFS 的模式判断", not single_mode, "; ".join(single_mode))
+
+print()
 print("== pvs 注入覆盖全部 FNOS 模式 ==")
 decoy = read("bin/pvs_decoy.py")
 for mode in fi.FNOS_MODES:
