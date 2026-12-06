@@ -151,8 +151,11 @@ def mount_table(path=None):
         mountpoint = _unescape(fields[1])
         if not mountpoint.startswith("/"):
             continue
+        # 选项也带上：「详情」里要显示这块盘实际是用什么参数挂的。挂载参数
+        # 不出现在别处，不在这里收集的话界面只能猜。
         table[mountpoint] = {"source": _unescape(fields[0]),
-                             "fstype": fields[2]}
+                             "fstype": fields[2],
+                             "options": fields[3] if len(fields) > 3 else ""}
     return table
 
 
@@ -304,7 +307,7 @@ def inspect(entry, serial, by_id=None, mounts_path=None, run=None):
         "expected_fstype": MOUNT_TYPES.get(mode, ""),
         "fstype": "", "link": "", "device": "", "device_exists": False,
         "mountpoint_exists": False, "mounted": False, "source": "",
-        "state": "", "message": "",
+        "options": "", "state": "", "message": "",
     }
 
     if mode in FNOS_MODES:
@@ -339,6 +342,7 @@ def inspect(entry, serial, by_id=None, mounts_path=None, run=None):
     if existing:
         result["mounted"] = True
         result["source"] = existing["source"]
+        result["options"] = existing.get("options", "")
         result["state"] = MOUNTED
         other = existing["source"]
         if (resolved["present"] and other.startswith("/")
@@ -397,7 +401,8 @@ def evaluate(items, by_id=None, mounts_path=None, run=None):
                 "serial": item.get("serial", ""), "mode": "", "mountpoint": "",
                 "expected_fstype": "", "fstype": "", "link": "", "device": "",
                 "device_exists": False, "mountpoint_exists": False,
-                "mounted": False, "source": "", "state": INVALID,
+                "mounted": False, "source": "", "options": "",
+                "state": INVALID,
                 "message": "检查记录失败，已跳过：{}".format(error),
             })
     return results
@@ -470,6 +475,7 @@ def fnos_inspect(entry, serial, by_id=None, mounts_path=None, run=None):
     if existing:
         result["mounted"] = True
         result["source"] = existing["source"]
+        result["options"] = existing.get("options", "")
         result["state"] = MOUNTED
         other = existing["source"]
         try:

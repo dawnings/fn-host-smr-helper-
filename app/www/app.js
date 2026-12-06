@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.1.37';
+  const PACKAGE_VERSION = '0.1.38';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -1233,6 +1233,11 @@
     }
     rows.push(['文件系统', status.fileSystem, false]);
     rows.push(['挂载点', status.mounts.length ? status.mounts.join('、') : '未挂载', true]);
+    /* 挂载参数：区带盘的 max_open_zones、f2fs 的 mode=lfs、飞牛空间的 prjquota
+       都只存在于挂载表里，界面不给看的话，出问题时只能登 SSH 查。已挂载才显示。 */
+    const volumeOptions = status.volumeRecord && status.volumeRecord.mounted
+      ? (status.volumeRecord.options || '') : '';
+    if (volumeOptions) rows.push(['挂载参数', volumeOptions, true]);
     rows.push(['管理方式', status.mode ? status.mountOwner : '未登记', false]);
     rows.push(['当前状态', status.label, false]);
     const volume = status.volumeRecord;
@@ -1243,6 +1248,7 @@
       ['存储空间 id', status.fnos ? (status.spaceId || '—') : '不适用'],
       ['裸卷检测', volume ? (volume.state || '—') : '不适用'],
       ['实际设备', volume && volume.device ? volume.device : '—'],
+      ['挂载参数', volume && volume.options ? volume.options : '—'],
       ['检测说明', volume && volume.message ? volume.message : status.hint]
     ];
     return '<div class="disk-expand" id="detail-' + esc(serial) + '" data-detail-panel="' + esc(serial) + '">' +
