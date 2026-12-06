@@ -70,6 +70,11 @@
 | `mkzonefs` | zonefs | 无（只要存在） | apt `zonefs-tools` → bookworm-backports / sid → 从 zonefs-tools 源码编译 |
 | `mkfs.xfs` | xfs-zoned、fnos-xfs | ≥ 6.15 | apt `xfsprogs` → `-t bookworm-backports` / `sid` → 从 xfsprogs 6.15.0 源码编译 |
 | `dmsetup`、`psql`、`lvs` | fnos-xfs、native | 无 | 系统基础组件，**只探测不安装** |
+| `gcc` | 兼容层现场编译 | 无 | apt `gcc`；**软依赖**，缺了只降级兼容层 |
+| `make` | 兼容层备用构建、源码兜底 | 无 | apt `make`；**软依赖** |
+| `ld`（binutils） | gcc 链接兼容层 `.so` | 无 | apt `binutils`；**软依赖** |
+
+工具分两档：`tier="format"`（默认，服务于某个格式化模式）与 `tier="compat"`（只服务于目标机上的兼容层编译：`compat/smr-parser.so`、`fnos-mountshim.so`、`fnos-trimaclshim.so`）。`compat` 档缺失**只降级**：`status()` 里进 `degraded` / `compat_missing` 并附一句 `compat_warning`，`ok` 不受影响，`install()` 也不把它算进失败，`--install` 退出码照样是 0——/usr/bin/gcc 装不上的机器仍然能装上包并正常格式化，只是归属、成员盘与 trimacl 兼容层不生效。这也是 `mountshim_inject.py` / `parser_inject.py` 在缺编译器时只打印「缺少 gcc/cc，无法编译兼容层；请在设置页「一键补齐依赖」补齐」而不抛 subprocess 原始报错的原因。
 
 **探测**（`--status`，纯只读）：先按 PATH 找，再扫 `/usr/sbin`、`/sbin`、`/usr/bin`、`/bin`、`/usr/local/{sbin,bin}`（网关的 PATH 经常没有 sbin）；`dmzadm` 优先取包内的 `app/compat/dmzadm`。版本用 `--version` 风格调用拿到输出后，用**一个通用正则** `(\d+)\.(\d+)(?:\.(\d+))?` 取第一个点分版本号——`mkfs.xfs` 的 `"mkfs.xfs version 6.15.0"`、btrfs-progs 的 `"btrfs-progs v6.2"`、`"mkzonefs, part of zonefs-tools v1.6.0"` 都能解析。
 
@@ -92,11 +97,13 @@
 
 **磁盘空间**：源码编译前检查 `/tmp` 可用空间，**低于 1536 MiB 直接跳过编译**并写明「剩余 X MiB，需要 Y MiB」。编译在 `/tmp/smr-deps-*` 下进行，无论成功、失败还是超时都会删除该目录。NAS 系统盘 16 GiB 已用 11 GiB 时仍有约 5 GiB，可以编译；再紧张就只走 apt。
 
+**顺序**：`--install` 先补编译工具链（gcc/make/binutils），再补格式化工具——否则空机器上 mkfs.xfs 的源码兜底会因为 make 还没装上而在本轮失败，要跑第二次才成功。
+
 **失败处理**：安装失败**绝不中断 FPK 安装**。`--install` 永远退出码 0；`install_callback` 里也用 `set +e` 包住，失败只往安装日志写一行说明。每个工具的尝试记录（每级步骤、退出码、输出尾部）都会返回，界面可以直接展示，并可用「一键补齐依赖」重试。上一次的结果落在 `<var>/deps-install.json`。
 
 **接口**（网关 `app/bin/usb-gateway.py`，`/app/smr-manager/api/...` 同样可用）：
 
-- `GET /api/deps-status`：只读，返回 `{ok, tools[], missing[], installable[], host{}, last_install}`。每个工具带 `name / label / path / version / minimum / ok / state(ok|old|missing) / reason / modes / system / installable`。**不调用 apt、不联网、不写文件**，SATA 后端重启期间也能用。
+- `GET /api/deps-status`：只读，返回 `{ok, tools[], missing[], installable[], degraded, compat_missing[], compat_warning, host{}, last_install}`。每个工具带 `name / label / path / version / minimum / ok / state(ok|old|missing) / reason / modes / tier(format|compat) / blocking / system / installable`。`ok` 只看 `blocking` 为真（format 档、非 system）的工具；`degraded` 表示兼容层编译工具缺失。**不调用 apt、不联网、不写文件**，SATA 后端重启期间也能用。
 - `POST /api/deps-install`：需要 `X-CSRF-Token`（和其他写接口一样从 `GET /state` 取），请求体可为空 `{}`。同步返回 `{ok, results[], counts, tools[], missing[], log[]}`；单个工具可能耗时数分钟，前端要把请求超时放宽（服务端 3600 秒）并提示「正在补齐，最长约 15 分钟」。同一时刻只允许一个任务，有磁盘任务在跑时返回 409。
 
 设置页「环境自检」用到的样式已加在 `app/www/style.css`：`.deps-toolbar`（说明 + 按钮）、`.deps-progress`（`busy`/`warn`/`bad` 进度条）、`.dep-version`（版本徽章，`ok`/`bad`）、`.dep-action`（行尾「可自动安装」标签或按钮）。

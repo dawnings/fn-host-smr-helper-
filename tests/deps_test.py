@@ -61,7 +61,7 @@ class Machine:
 
     def __init__(self, tools=None, packages=None, apt=True, apt_update_ok=True,
                  free_bytes=FAT, download_ok=False, build_ok=False,
-                 build_tools=None, timeouts=()):
+                 build_tools=None, timeouts=(), toolchain=True):
         self.tools = {name: {"path": value[0], "output": value[1]}
                       for name, value in (tools or {}).items()}
         self.packages = dict(packages or {})
@@ -75,10 +75,15 @@ class Machine:
         self.build_tools = dict(build_tools or {})
         self.building = None
         self.timeouts = set(timeouts)
+        # The C toolchain is a soft dependency: the default machine has one so
+        # the formatting cases stay focused on formatting, and a case that
+        # simulates a bare fnOS box passes toolchain=False.
         self.binaries = {"apt-get": "/usr/bin/apt-get",
                          "dpkg-query": "/usr/bin/dpkg-query",
                          "tar": "/usr/bin/tar", "make": "/usr/bin/make",
                          "cc": "/usr/bin/cc"}
+        if toolchain:
+            self.binaries.update({"gcc": "/usr/bin/gcc", "ld": "/usr/bin/ld"})
         self.calls = []
         self.envs = []
 
@@ -115,6 +120,12 @@ class Machine:
             return 0, self.tools[base]["output"]
         if base == "tar":
             return self._answer("解压源码", 0, "tar: ok")
+        if base in ("gcc", "ld", "cc") and command[1:] in (["--version"], ["-V"]):
+            return 0, {"gcc": "gcc (Debian 12.2.0-14) 12.2.0",
+                       "cc": "cc (Debian 12.2.0-14) 12.2.0",
+                       "ld": "GNU ld (GNU Binutils for Debian) 2.40"}[base]
+        if base == "make" and command[1:2] == ["--version"]:
+            return 0, "GNU Make 4.3"
         if base == "make":
             installing = command[1:2] == ["install"]
             label = "安装" if installing else "编译"
@@ -226,7 +237,7 @@ def t_status_shape():
     report = machine.status()
     names = [tool["name"] for tool in report["tools"]]
     assert names == ["mkfs.xfs", "mkfs.btrfs", "mkzonefs", "mkfs.f2fs", "dmzadm",
-                     "dmsetup", "psql", "lvs"], names
+                     "dmsetup", "psql", "lvs", "gcc", "make", "ld"], names
     assert report["ok"] is False, "a missing mkfs.xfs must not report ok"
     assert "mkfs.xfs" in report["installable"], report["installable"]
     assert "psql" not in report["installable"], "system tools are not installable"
@@ -234,6 +245,11 @@ def t_status_shape():
     assert xfs["state"] == "missing" and xfs["version"] == "", xfs
     btrfs = [tool for tool in report["tools"] if tool["name"] == "mkfs.btrfs"][0]
     assert btrfs["state"] == "ok" and btrfs["version"] == "6.2.0", btrfs
+    # The compiler toolchain is reported, but in the soft tier: it must not
+    # make report["ok"] false nor be listed as blocking.
+    for name in ("gcc", "make", "ld"):
+        tool = [item for item in report["tools"] if item["name"] == name][0]
+        assert tool["tier"] == "compat" and tool["blocking"] is False, tool
 check("status: tool list, states and installable set", t_status_shape)
 
 
@@ -496,7 +512,8 @@ def t_system_tools_are_probed_only():
         assert "系统" in item["message"], item["message"]
     installed = [call[-1] for call in machine.commands(["apt-get", "install"])]
     assert installed == [], "system tools must never be installed: " + str(installed)
-    assert report["counts"]["total"] == 5, report["counts"]
+    # 4 formatting tools + dmzadm + the 3 compat-tier compiler tools
+    assert report["counts"]["total"] == 8, report["counts"]
 check("install: dmsetup / psql / lvs are probed only",
       t_system_tools_are_probed_only)
 
@@ -525,7 +542,7 @@ def t_one_broken_tool_does_not_abort():
     report = worker.install()
     assert result_of(report, "mkfs.btrfs")["action"] == "failed", report["counts"]
     assert "boom" in result_of(report, "mkfs.btrfs")["message"]
-    assert report["counts"]["total"] == 5, report["counts"]
+    assert report["counts"]["total"] == 8, report["counts"]
     assert "异常" in " ".join(report["log"]), report["log"]
 check("install: one broken tool does not abort the run",
       t_one_broken_tool_does_not_abort)
@@ -561,7 +578,8 @@ def t_cli_status_json():
         code = deps.main(["--status", "--json", "--no-apt", "--no-build"])
     assert code == 0, code
     payload = json.loads(buffer.getvalue())
-    assert sorted(payload) == ["checked", "host", "installable", "last_install",
+    assert sorted(payload) == ["checked", "compat_missing", "compat_warning",
+                               "degraded", "host", "installable", "last_install",
                                "missing", "ok", "root", "tools"], sorted(payload)
     names = [tool["name"] for tool in payload["tools"]]
     assert "mkfs.xfs" in names and "dmzadm" in names, names

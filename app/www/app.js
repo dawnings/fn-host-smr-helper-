@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.1.31';
+  const PACKAGE_VERSION = '0.1.32';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -1785,39 +1785,49 @@
     const report = data || {};
     state.toolDeps = report;
     const tools = Array.isArray(report.tools) ? report.tools : [];
-    const missing = tools.filter(item => item.state === 'missing');
-    const old = tools.filter(item => item.state === 'old');
+    // tier === 'compat' 的是「兼容层编译工具」（gcc/make/binutils）：缺了只让
+    // 归属、成员盘、trimacl 失效，安装与格式化照常，所以单独计数、单独措辞，
+    // 不能和格式化工具混在「需要处理」里吓人。
+    const missing = tools.filter(item => item.state === 'missing' && item.tier !== 'compat');
+    const old = tools.filter(item => item.state === 'old' && item.tier !== 'compat');
     const broken = missing.length + old.length;
+    const soft = tools.filter(item => item.tier === 'compat' && item.state !== 'ok');
     const canInstall = (report.installable || []).length > 0;
     if (btn) btn.disabled = !canInstall;
     if (summary) {
       if (report.error) {
         summary.textContent = '检查失败：' + report.error;
       } else if (!broken) {
-        summary.textContent = '格式化工具齐全（' + tools.length + ' 项）。';
+        summary.textContent = soft.length
+          ? '格式化工具齐全；兼容层编译工具缺 ' + soft.length + ' 项（只降级兼容层，不影响安装）。'
+          : '格式化工具齐全（' + tools.length + ' 项）。';
       } else {
         summary.textContent = broken + ' 项需要处理：' +
           (missing.length ? missing.length + ' 项缺失' : '') +
           (missing.length && old.length ? '，' : '') +
           (old.length ? old.length + ' 项版本过低' : '') +
-          (canInstall ? '；可自动补齐' : '；需手动安装');
+          (canInstall ? '；可自动补齐' : '；需手动安装') +
+          (soft.length ? '。另有 ' + soft.length + ' 项兼容层编译工具缺失' : '');
       }
     }
     if (!tools.length) {
       box.innerHTML = '<p class="hint">没有拿到工具清单。</p>';
       return;
     }
+    const modeLabels = { 'compat-compile': '兼容层编译' };
     const rows = tools.map(item => {
       const ok = item.state === 'ok';
+      const soft = item.tier === 'compat';
       const need = item.minimum ? item.minimum : '—';
       const version = item.version ? esc(item.version) : (item.path ? '已安装' : '未安装');
       const modes = Array.isArray(item.modes) && item.modes.length
-        ? ' · ' + item.modes.join('/') : '';
+        ? ' · ' + item.modes.map(name => modeLabels[name] || name).join('/') : '';
       return '<div class="row"><div class="row-main">' +
         '<strong>' + esc(item.label || item.name) + '</strong>' +
-        '<small>' + version + '（要求 ≥ ' + esc(need) + '）' + modes + '</small>' +
+        '<small>' + version + (soft ? '' : '（要求 ≥ ' + esc(need) + '）') + modes + '</small>' +
         '</div>' +
         (ok ? '<span class="badge ok">正常</span>'
+           : soft ? '<span class="badge warn">兼容层缺</span>'
            : '<span class="badge bad">' + (item.state === 'old' ? '版本低' : '缺失') + '</span>') +
         '</div>';
     });

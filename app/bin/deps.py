@@ -28,6 +28,14 @@ The version is re-probed after every step, so an attempt that does not reach
 the minimum falls through to the next one.  Source builds are skipped outright
 when /tmp does not have enough free space: the NAS system disk is often 16 GiB
 with most of it already used.
+
+Two tiers of tools live in this list.  A "format" tool (the default) is needed
+by one of the formatting modes; a "compat" tool is needed only to compile the
+compatibility layer (bin/parser_inject.py and bin/mountshim_inject.py build the
+three .so files on the target).  A missing compat tool therefore degrades the
+page to "兼容层不可用" but never counts as a failure: install() still exits 0,
+and a package install that called it keeps going.  That distinction is what
+keeps a box without gcc from showing "装上了但没效果" with no explanation.
 """
 
 import argparse
@@ -189,6 +197,48 @@ DEFAULT_SPECS = (
         "tiers": (),
         "source": None,
     },
+    # --- 兼容层编译工具链（tier="compat"：软依赖，缺失只降级）--------------
+    # 三个兼容层 .so（smr-parser / fnos-mountshim / fnos-trimaclshim）在目标机上
+    # 现场编译，靠的就是这三个工具。它们不参与格式化，缺了只会让兼容层
+    # （红标、成员盘归属、trimacl）静默失效，磁盘格式化与管理照常可用。
+    # 因此归到 tier="compat"：status() 只把它们记进 degraded / compat_missing，
+    # 不影响 ok；install() 也不把它们算进失败，退出码仍然是 0，绝不中止 FPK 安装。
+    {
+        "name": "gcc",
+        "label": "C 编译器 (gcc)",
+        "flags": ("--version",),
+        "minimum": None,
+        "modes": ("compat-compile",),
+        "tier": "compat",
+        "packages": ("gcc",),
+        "tiers": (),
+        "source": None,
+        "missing_hint": "编译兼容层 .so 需要 gcc；缺失时归属/成员盘/trimacl 不生效",
+    },
+    {
+        "name": "make",
+        "label": "make 构建工具",
+        "flags": ("--version",),
+        "minimum": None,
+        "modes": ("compat-compile",),
+        "tier": "compat",
+        "packages": ("make",),
+        "tiers": (),
+        "source": None,
+        "missing_hint": "兼容层备用构建（compat/Makefile）与源码编译兜底需要 make",
+    },
+    {
+        "name": "ld",
+        "label": "链接器 (binutils)",
+        "flags": ("--version",),
+        "minimum": None,
+        "modes": ("compat-compile",),
+        "tier": "compat",
+        "packages": ("binutils",),
+        "tiers": (),
+        "source": None,
+        "missing_hint": "gcc 链接 .so 需要 binutils 的 ld",
+    },
 )
 
 
@@ -236,6 +286,21 @@ def _tail(text, limit=400):
     if len(compact) <= limit:
         return compact
     return "..." + compact[-limit:]
+
+
+def _compat_warning(names):
+    """One sentence for a machine that cannot compile the compat layer.
+
+    Missing compiler tools are reported in exactly one place so the CLI, the
+    install journal and the page all say the same thing: the compat layer is
+    off, and the package install is not affected.
+    """
+    names = [name for name in (names or []) if name]
+    if not names:
+        return ""
+    return ("缺少兼容层编译工具（{}）：归属识别、成员盘显示与 trimacl 兼容层当前不可用；"
+            "不影响安装与磁盘管理，可在设置页「一键补齐依赖」补齐后重试。").format(
+        "、".join(names))
 
 
 def _which(name):
@@ -442,6 +507,7 @@ class Deps:
                 name, _text(version) or "未知", _text(minimum))
         installable = bool(not spec.get("system") and
                            (spec.get("packages") or spec.get("source")))
+        tier = spec.get("tier") or "format"
         record = {
             "name": name,
             "label": spec.get("label") or name,
@@ -449,6 +515,12 @@ class Deps:
             "version": _text(version),
             "minimum": _text(minimum),
             "modes": list(spec.get("modes") or ()),
+            # tier: "format" (a formatting mode needs it) or "compat" (only the
+            # on-target compile of the compat layer needs it).  blocking keeps
+            # the one place that decides whether the install is healthy: a
+            # missing compat tool is a degradation, never a failure.
+            "tier": tier,
+            "blocking": bool(not spec.get("system") and tier != "compat"),
             "system": bool(spec.get("system")),
             "installable": installable,
             "ok": ok,
@@ -467,8 +539,14 @@ class Deps:
     def status(self):
         """Read-only report of every tool, for the page and for --status."""
         tools = [self.probe(spec["name"]) for spec in self.specs]
-        required = [tool for tool in tools if not tool["system"]]
+        required = [tool for tool in tools if tool["blocking"]]
+        compat_missing = [tool["name"] for tool in tools
+                          if tool["tier"] == "compat" and not tool["ok"]]
         return {
+            # Only the blocking tier decides this: a box without a compiler can
+            # format and manage every disk, so reporting "not ok" there would
+            # make the page (and anyone reading deps-install.json) believe the
+            # install is broken when only the compat layer is off.
             "ok": all(tool["ok"] for tool in required),
             "checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "root": str(self.root or ""),
@@ -476,6 +554,9 @@ class Deps:
             "missing": [tool["name"] for tool in tools if not tool["ok"]],
             "installable": [tool["name"] for tool in tools
                             if tool["installable"] and not tool["ok"]],
+            "degraded": bool(compat_missing),
+            "compat_missing": compat_missing,
+            "compat_warning": _compat_warning(compat_missing),
             "host": self._host(),
             "last_install": self.last_install(),
         }
@@ -515,10 +596,12 @@ class Deps:
             return
         snapshot = {
             "ok": result["ok"],
+            "degraded": result.get("degraded", False),
+            "compat_missing": result.get("compat_missing") or [],
             "finished": result["finished"],
             "counts": result["counts"],
             "results": [{key: item.get(key) for key in
-                         ("name", "label", "action", "method", "version",
+                         ("name", "label", "tier", "action", "method", "version",
                           "minimum", "ok", "message")}
                         for item in result["results"]],
         }
@@ -709,6 +792,7 @@ class Deps:
         record = {
             "name": name,
             "label": spec.get("label") or name,
+            "tier": spec.get("tier") or "format",
             "system": bool(spec.get("system")),
             "action": "none",
             "method": "",
@@ -788,6 +872,8 @@ class Deps:
         if failures:
             record["message"] += "：{}".format("；".join(_tail(item, 200)
                                                         for item in failures[-3:]))
+        if record["tier"] == "compat":
+            record["message"] += "（只影响兼容层，不会中止安装）"
         self._note("{} 自动补齐失败".format(name))
         return record
 
@@ -799,7 +885,12 @@ class Deps:
         """
         started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         results = []
-        for spec in self.specs:
+        # 编译工具链先补齐：mkfs.xfs / mkzonefs 的源码兜底要用 make 和 cc，而它们
+        # 排在表尾。空机器上一轮里先跑源码编译就会以「缺少 make，无法编译」告终，
+        # 要等第二次 --install 才成功。按"先补编译器、再补格式化工具"排序即可。
+        ordered = ([spec for spec in self.specs if spec.get("tier") == "compat"] +
+                   [spec for spec in self.specs if spec.get("tier") != "compat"])
+        for spec in ordered:
             try:
                 results.append(self._install_one(spec))
             except Exception as error:   # one broken tool must not stop the rest
@@ -807,6 +898,7 @@ class Deps:
                 results.append({
                     "name": spec["name"],
                     "label": spec.get("label") or spec["name"],
+                    "tier": spec.get("tier") or "format",
                     "system": bool(spec.get("system")),
                     "action": "failed", "method": "", "ok": False,
                     "version": "", "minimum": _text(spec.get("minimum")),
@@ -820,7 +912,8 @@ class Deps:
         # System components are only probed, so they are never counted here:
         # "跳过 3" on a healthy machine would read like a failure.
         counts = {"total": 0, "satisfied": 0, "installed": 0,
-                  "failed": 0, "skipped": 0}
+                  "failed": 0, "skipped": 0, "soft_failed": 0}
+        hard_failed = []
         for item in results:
             if item.get("system"):
                 continue
@@ -832,10 +925,21 @@ class Deps:
                 counts["installed"] += 1
             elif action == "failed":
                 counts["failed"] += 1
+                if item.get("tier") == "compat":
+                    counts["soft_failed"] += 1
+                else:
+                    hard_failed.append(item["name"])
             else:
                 counts["skipped"] += 1
+        # Even when a compat tool could not be installed, ok stays true: the
+        # package install that called us is still healthy, it just loses the
+        # compat layer.  --install keeps returning 0 either way.
         result = {
-            "ok": counts["failed"] == 0,
+            "ok": not hard_failed,
+            "hard_failed": hard_failed,
+            "degraded": bool(current.get("compat_missing")),
+            "compat_missing": current.get("compat_missing") or [],
+            "compat_warning": current.get("compat_warning") or "",
             "started": started,
             "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "counts": counts,
@@ -876,7 +980,12 @@ def render_status(report):
         state = {"ok": "正常", "old": "过低", "missing": "缺失"}.get(
             tool.get("state"), tool.get("state") or "")
         note = tool.get("reason") or ""
-        if tool.get("ok") and tool.get("system"):
+        if tool.get("tier") == "compat":
+            # 兼容层编译工具：正常时说明用途，缺失时强调"只降级"，避免被读成
+            # 一个需要中止安装的失败。
+            note = ("兼容层编译工具（缺失只降级，不中止安装）" if tool.get("ok")
+                    else (note + "；只降级兼容层，不中止安装").strip("；"))
+        elif tool.get("ok") and tool.get("system"):
             note = "系统组件，只探测不安装"
         elif tool.get("ok"):
             note = "随包发布" if tool.get("modes") == ["native"] else "可格式化对应模式"
@@ -895,7 +1004,14 @@ def render_status(report):
             host.get("apt_get") or "未找到",
             "{} MiB".format(free // MB) if isinstance(free, int) else "未知",
             "允许" if host.get("build_space_ok") else "空间不足，将跳过"))
-    lines.append("总体：{}".format("全部就绪" if report.get("ok") else "有工具缺失或版本不足"))
+    compat_missing = report.get("compat_missing") or []
+    if report.get("ok"):
+        overall = "核心依赖就绪，兼容层降级" if compat_missing else "全部就绪"
+    else:
+        overall = "有工具缺失或版本不足"
+    lines.append("总体：{}".format(overall))
+    if compat_missing:
+        lines.append(_compat_warning(compat_missing))
     return "\n".join(lines)
 
 
@@ -911,16 +1027,26 @@ def render_install(report):
                                item.get("message") or "")))
     counts = report.get("counts") or {}
     lines.append("")
-    lines.append("结果：{} 个工具，已满足 {}，新装 {}，失败 {}，跳过 {}".format(
+    totals = "结果：{} 个工具，已满足 {}，新装 {}，失败 {}，跳过 {}".format(
         counts.get("total", 0), counts.get("satisfied", 0),
         counts.get("installed", 0), counts.get("failed", 0),
-        counts.get("skipped", 0)))
-    remaining = report.get("missing") or []
+        counts.get("skipped", 0))
+    if counts.get("soft_failed"):
+        # 失败 3 而总体 ok 会让人以为自相矛盾，这里直接点明失败的是哪一类。
+        totals += "（其中兼容层编译工具 {} 个，只降级）".format(counts["soft_failed"])
+    lines.append(totals)
+    compat_missing = report.get("compat_missing") or []
+    remaining = [name for name in (report.get("missing") or [])
+                 if name not in compat_missing]
     if remaining:
         lines.append("仍有缺失或版本不足：{}（只记录，不中断安装流程）".format(
             "、".join(remaining)))
+    elif compat_missing:
+        lines.append("核心依赖就绪。")
     else:
         lines.append("全部依赖就绪。")
+    if compat_missing:
+        lines.append(_compat_warning(compat_missing))
     return "\n".join(lines)
 
 

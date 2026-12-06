@@ -102,12 +102,32 @@ def _elf_x86_64(path):
     return header[4] == 2 and header[5] == 1 and header[18] == 0x3E
 
 
+MISSING_COMPILER = (
+    "缺少 gcc/cc，无法在目标机编译归属兼容层"
+    "（fnos-mountshim.so / fnos-trimaclshim.so）；"
+    "请在设置页「一键补齐依赖」里补齐 gcc、make、binutils，"
+    "或手动执行 apt-get install -y gcc make binutils 后重试。"
+    "兼容层未启用，安装与磁盘管理不受影响。")
+
+
+def compiler_path():
+    """Absolute path of the C compiler, or "" when the toolchain is absent.
+
+    Checked before running anything: handing a non-existent path to run() only
+    produces "[Errno 2] No such file or directory" in the installation log,
+    which tells the user neither what is missing nor how to fix it.
+    """
+    return shutil.which("gcc") or shutil.which("cc") or ""
+
+
 def _compile(root, source_name, output_name, run):
     source = Path(root) / "compat" / source_name
     output = lib_path(root, output_name)
     if not source.is_file():
         raise RuntimeError("找不到 {}".format(source))
-    gcc = shutil.which("gcc") or "/usr/bin/gcc"
+    gcc = compiler_path()
+    if not gcc:
+        raise RuntimeError(MISSING_COMPILER)
     code, text = run([gcc, "-shared", "-fPIC", "-O2", "-Wall",
                       "-o", str(output), str(source), "-ldl"], 300)
     if code or not output.is_file():
@@ -140,7 +160,13 @@ def build(root, run=run):
         except RuntimeError as error:
             problems.append(str(error))
     if not results:
-        raise RuntimeError("；".join(problems))
+        # Both libraries fail for the same reason on a box without a compiler;
+        # report it once instead of the same paragraph twice.
+        unique = []
+        for problem in problems:
+            if problem not in unique:
+                unique.append(problem)
+        raise RuntimeError("；".join(unique))
     return {"outputs": results, "problems": problems}
 
 
@@ -196,6 +222,7 @@ def status(root, unit_dir=None, run=run):
         "dropin_present": target.is_file(),
         "dropin_text": target.read_text() if target.is_file() else "",
         "preload_available": preload_entries(root),
+        "compiler": compiler_path(),
         "shim_built": lib_path(root, SHIM_LIB).is_file(),
         "shim_source": (Path(root) / "compat" / SHIM_SOURCE).is_file(),
         "trimacl_built": lib_path(root, TRIMACL_LIB).is_file(),
@@ -216,14 +243,23 @@ def main(argv=None):
     parser.add_argument("--restart", action="store_true")
     options = parser.parse_args(argv)
 
+    build_failure = ""
     try:
         if options.build:
-            built = build(options.root)
-            for item in built["outputs"]:
-                print("已编译 {}（{} 字节，{}）".format(
-                    item["output"], item["bytes"], item["compiler"]))
-            for problem in built["problems"]:
-                print("编译未完成：" + problem)
+            try:
+                built = build(options.root)
+                for item in built["outputs"]:
+                    print("已编译 {}（{} 字节，{}）".format(
+                        item["output"], item["bytes"], item["compiler"]))
+                for problem in built["problems"]:
+                    print("编译未完成：" + problem)
+                    build_failure = build_failure or problem
+            except RuntimeError as error:
+                # 缺编译器是最常见的一种：清清楚地说清"是兼容层降级，不中断
+                # 安装"，然后仍然尝试把已有的库写进 drop-in。
+                build_failure = str(error)
+                print("兼容层编译未完成（安装继续）：{}".format(build_failure),
+                      file=sys.stderr)
         if options.apply:
             result = apply(options.root, options.unit_dir or None, options.restart)
             print("已写入 {}".format(result["dropin"]))
@@ -233,6 +269,10 @@ def main(argv=None):
                     print("  失败：{} -> {} {}".format(
                         item["command"], item["code"], item["output"]),
                         file=sys.stderr)
+                return 1
+            if build_failure:
+                print("已写入的 drop-in 只包含现有库；重新编译需要 gcc、make、binutils。",
+                      file=sys.stderr)
                 return 1
             return 0
         if options.remove:

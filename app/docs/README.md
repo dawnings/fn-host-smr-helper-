@@ -24,13 +24,13 @@
 - /sys/kernel/btf/vmlinux 存在；内核 config 开启 CONFIG_KPROBES/KRETPROBES/DEBUG_INFO_BTF
 
 **compat（缺失仍可安装，但兼容识别不可用）：**
-- gcc 或 gcc-12、make
+- gcc 或 gcc-12、make、ld（binutils）——后端 `--check-deps` 把它们固定为 `compat` 档，rc 只看 hard，所以缺编译器不会中止安装；`app/bin/deps.py` 里同样是 `tier="compat"` 的软依赖，缺失只在设置页显示「兼容层降级」。
 - /lib/modules/$(uname -r)/build
 - 内核版本 >= 6.12
 
 **表现：**
 - hard 缺失：安装/升级失败，安装日志（TRIM_TEMP_LOGFILE）逐项列出缺什么、为什么需要、建议安装方式；不会留下半安装状态。
-- 仅 compat 缺失：`install-deps` 会尝试安装 `gcc`（或 `gcc-12`）、`make` 和 `linux-headers-$(uname -r)`；若仍缺失，安装成功但兼容识别与控制器策略不可用，安装日志和“识别”页顶部会提示原因。补齐依赖后可在识别页手动重试。
+- 仅 compat 缺失：`install-deps` 会尝试安装 `gcc`（或 `gcc-12`）、`make` 和 `linux-headers-$(uname -r)`；安装/升级回调里还会再跑一次 `deps.py --install` 补齐 `gcc`/`make`/`binutils`。若仍缺失，安装成功但兼容识别与控制器策略不可用，安装日志和「设置 → 环境自检」会提示「兼容层降级」并给出补齐入口；`parser_inject.py` / `mountshim_inject.py` 打印的是「缺少 gcc/cc，无法编译兼容层…」，不是 subprocess 原始报错。补齐依赖后可在设置页「一键补齐依赖」重试。
 - 安装/升级是唯一会自动安装软件包的时机；运行期与内核升级之后不安装任何软件包，界面只报告缺失项，需用户补齐匹配当前内核的 headers。
 - 内核升级后缺新内核头文件：daemon 启动时重新检查，界面直接显示该缺失。
 - 若系统软件源没有当前内核匹配的 headers，需先从飞牛对应软件源安装该版本头文件；脚本不会替换内核或安装不匹配的 headers。

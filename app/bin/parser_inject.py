@@ -102,6 +102,18 @@ def missing_symbols(library=None):
     return [name for name in REQUIRED_SYMBOLS if name not in exported]
 
 
+MISSING_COMPILER = (
+    "缺少 gcc/cc，无法编译归属兼容层（{target}）；"
+    "请在设置页「一键补齐依赖」里补齐 gcc、make、binutils，"
+    "或手动执行 apt-get install -y gcc make binutils 后重试。"
+    "兼容层未启用，安装与磁盘管理不受影响。")
+
+
+def compiler_path():
+    """Absolute path of the C compiler, or "" when the toolchain is absent."""
+    return shutil.which("gcc") or shutil.which("cc") or ""
+
+
 def build_parser(root):
     """Compile compat/smr-parser.c on this machine.
 
@@ -109,15 +121,20 @@ def build_parser(root):
     carries that build host's libc assumptions. Compiling on the target keeps
     it matched to the running system and is the fallback when a shipped binary
     does not fit. Returns (ok, message).
+
+    A missing compiler is the common case on a minimal fnOS install, and it is
+    *not* an install failure: the message says what is missing, how to fix it
+    and that everything else still works, instead of surfacing the raw
+    subprocess error from running a program that is not there.
     """
     base = Path(root).resolve()
     source = base / "compat" / "smr-parser.c"
     target = base / "compat" / "smr-parser.so"
     if not source.is_file():
         return False, "缺少解析器源码 {}".format(source)
-    compiler = shutil.which("gcc") or shutil.which("cc")
+    compiler = compiler_path()
     if not compiler:
-        return False, "未找到 gcc/cc，无法在目标机编译"
+        return False, MISSING_COMPILER.format(target=target.name)
     staged = base / "compat" / "smr-parser.so.new"
     try:
         if staged.exists():
@@ -132,7 +149,15 @@ def build_parser(root):
         except OSError:
             pass
         detail = (result.stderr or result.stdout).strip().splitlines()
-        return False, "编译失败：{}".format(detail[-1] if detail else "未知错误")
+        text = (result.stderr or "") + (result.stdout or "")
+        # 头文件缺失的典型报错（fatal error: stdio.h: No such file...）也归到
+        # 「运维能看懂」的一类：指向设置页的一键补齐，而不是只丢一行 gcc 输出。
+        hint = ""
+        if "fatal error" in text or "No such file" in text:
+            hint = ("（缺少编译工具链或 C 头文件，可在设置页「一键补齐依赖」里"
+                    "安装 gcc、make、binutils 后重试）")
+        return False, "编译失败：{}{}".format(detail[-1] if detail else "未知错误",
+                                             hint)
     loadable, error = parser_is_loadable(staged)
     if not loadable:
         try:
@@ -286,7 +311,8 @@ def collect(root, force):
         "parser": str(parser),
         "parser_loadable": loadable,
         "parser_error": loadable_error,
-        "build_possible": bool(shutil.which("gcc") or shutil.which("cc"))
+        "compiler": compiler_path(),
+        "build_possible": bool(compiler_path())
                           and (Path(root).resolve() / "compat" / "smr-parser.c").is_file(),
         "parser_level": parser_level,
         "dropin": str(DROPIN),
