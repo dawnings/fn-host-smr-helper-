@@ -1,0 +1,14 @@
+[package]
+name = "fn-host-smr"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "smr-manager"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+smr-sys = { path = "../sys" }
+smr-core = { path = "../core" }
