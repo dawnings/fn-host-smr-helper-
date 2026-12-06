@@ -53,6 +53,16 @@ RECOMMENDED = XFS_ZONED
 # fnos-xfs is mounted on /vol<id> by the code below, so neither has an entry.
 MOUNT_TYPES = {BTRFS_ZONED: "btrfs", ZONEFS: "zonefs", XFS_ZONED: "xfs",
                F2FS_ZONED: "f2fs"}
+# 外置卷的挂载选项。区带盘有两个必须显式给的东西：
+#   XFS  max_open_zones=128 —— 盘只允许同时打开 128 个区带，不给这个上限时
+#        多个文件并发写入会报 too many open zones；
+#   F2FS mode=lfs            —— 区带设备上必须用 LFS 模式，否则 mkfs 的区带
+#        布局和挂载模式对不上。
+# 之前这两条只在「飞牛空间」那条路上有，外置卷挂载完全没传 -o，于是重启后
+# 选项就丢了（开发机上看到的现象是 media1/media2 有 max_open_zones，那是旧版
+# 本挂的，重启就会退化）。btrfs 和 zonefs 不需要额外选项，留空。
+BARE_MOUNT_OPTIONS = {XFS_ZONED: "max_open_zones=128",
+                      F2FS_ZONED: "mode=lfs"}
 # Reverse map used when a volume already exists on disk and has to be adopted
 # rather than formatted: the probed filesystem says which mode it must be.
 BARE_FSTYPES = {fstype: mode for mode, fstype in MOUNT_TYPES.items()}
@@ -1181,10 +1191,13 @@ def _mount_external(record, model, serial, requested=None):
         return None
     mountpoint = Path(VOL00) / _mount_name(model, serial, requested)
     mountpoint.mkdir(mode=0o755, parents=True, exist_ok=True)
+    options = BARE_MOUNT_OPTIONS.get(mode, "")
+    extra = ["-o", options] if options else []
     if mode == ZONEFS:
-        run(["mount", "-t", fstype, record["id"], str(mountpoint)])
+        run(["mount", "-t", fstype] + extra + [record["id"], str(mountpoint)])
     else:
-        run(["mount", "-t", fstype, "-U", record["uuid"], str(mountpoint)])
+        run(["mount", "-t", fstype] + extra +
+            ["-U", record["uuid"], str(mountpoint)])
     record["mountpoint"] = str(mountpoint)
     return mountpoint
 
@@ -1502,22 +1515,27 @@ def mount_external(var, serial, action="mount"):
         target = Path(mountpoint)
         target.mkdir(mode=0o755, parents=True, exist_ok=True)
         if mode == ZONEFS:
-            result = run(["mount", "-t", fstype, device, str(target)], check=False)
+            options = BARE_MOUNT_OPTIONS.get(mode, "")
+            extra = ["-o", options] if options else []
+            result = run(["mount", "-t", fstype] + extra +
+                         [device, str(target)], check=False)
         else:
             # 优先用登记里的文件系统 UUID：by-id 路径会随设备名漂移，UUID 更稳。
             # 但 UUID 会因为重新格式化而变化，登记过期时不能就此失败——回退到
             # 直接按设备路径挂，并把新 UUID 写回登记，避免用户卡在"登记永远对不上"。
             fs_uuid = str(entry.get("uuid") or "")
+            options = BARE_MOUNT_OPTIONS.get(mode, "")
+            extra = ["-o", options] if options else []
             result = None
             if fs_uuid:
-                result = run(["mount", "-t", fstype, "-U", fs_uuid, str(target)],
-                             check=False)
+                result = run(["mount", "-t", fstype] + extra +
+                             ["-U", fs_uuid, str(target)], check=False)
             if result is None or result.returncode:
                 if fs_uuid:
                     print("Mount by UUID {} failed, falling back to {}."
                           .format(fs_uuid, device), flush=True)
-                result = run(["mount", "-t", fstype, device, str(target)],
-                             check=False)
+                result = run(["mount", "-t", fstype] + extra +
+                             [device, str(target)], check=False)
         if result.returncode:
             detail = (result.stderr or result.stdout or "").strip()
             raise RuntimeError("挂载失败：{}。{}".format(

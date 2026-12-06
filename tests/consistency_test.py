@@ -19,6 +19,7 @@ import os
 import re
 import sys
 
+CHR10 = chr(10)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "app")
 sys.path.insert(0, os.path.join(APP, "bin"))
@@ -133,6 +134,35 @@ for path in ("bin/force_initialize.py", "bin/automount.py", "bin/reconcile.py"):
         if "=== FNOS_XFS" in line:
             single_mode.append("{}:{} {}".format(path, number, stripped))
 check("没有只认 FNOS_XFS 的模式判断", not single_mode, "; ".join(single_mode))
+
+print()
+print("== 外置区带卷的挂载选项 ==")
+check("force_initialize 的 BARE_MOUNT_OPTIONS 含 xfs-zoned",
+      "xfs-zoned" in fi.BARE_MOUNT_OPTIONS)
+check("force_initialize 的 BARE_MOUNT_OPTIONS 含 f2fs-zoned",
+      "f2fs-zoned" in fi.BARE_MOUNT_OPTIONS)
+check("automount 与 force_initialize 的 BARE_MOUNT_OPTIONS 相同",
+      fi.BARE_MOUNT_OPTIONS == am.BARE_MOUNT_OPTIONS,
+      repr(fi.BARE_MOUNT_OPTIONS) + " vs " + repr(am.BARE_MOUNT_OPTIONS))
+check("xfs-zoned 带 max_open_zones",
+      "max_open_zones" in fi.BARE_MOUNT_OPTIONS.get("xfs-zoned", ""),
+      fi.BARE_MOUNT_OPTIONS.get("xfs-zoned", ""))
+check("f2fs-zoned 带 mode=lfs",
+      "mode=lfs" in fi.BARE_MOUNT_OPTIONS.get("f2fs-zoned", ""),
+      fi.BARE_MOUNT_OPTIONS.get("f2fs-zoned", ""))
+
+# 每个 mount -t 调用都必须带选项。踩过：外置卷三处挂载点全裸调 mount，
+# 开发机上看着有 max_open_zones（旧版本挂的），重启就退化。
+no_option = []
+for path in ("bin/force_initialize.py", "bin/automount.py"):
+    lines = read(path).splitlines()
+    for number, line in enumerate(lines, 1):
+        if 'mount", "-t"' not in line:
+            continue
+        window = CHR10.join(lines[number - 1:number + 2])
+        if "extra" not in window and "FNOS_MOUNT_OPTIONS" not in window:
+            no_option.append("{}:{}".format(path, number))
+check("每个 mount -t 调用都带挂载选项", not no_option, ", ".join(no_option))
 
 print()
 print("== pvs 注入覆盖全部 FNOS 模式 ==")

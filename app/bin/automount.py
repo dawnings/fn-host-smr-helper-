@@ -84,6 +84,12 @@ FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs"}
 # 与 force_initialize.FNOS_MOUNT_OPTIONS 保持一致：prjquota 是必需的。
 # 飞牛给用户目录设 project ID 做配额，不挂 prjquota 时 f2fs 会 EOPNOTSUPP，
 # 用户目录和团队目录都建不出来。
+# 外置区带卷的挂载选项，与 force_initialize.BARE_MOUNT_OPTIONS 保持一致。
+# XFS 需要 max_open_zones（盘只允许同时打开 128 个区带），
+# F2FS 在区带上必须 mode=lfs。btrfs / zonefs 不需要额外选项。
+BARE_MOUNT_OPTIONS = {"xfs-zoned": "max_open_zones=128",
+                      "f2fs-zoned": "mode=lfs"}
+
 FNOS_MOUNT_OPTIONS = {
     FNOS_XFS: "prjquota,max_open_zones=128",
     FNOS_F2FS: "mode=lfs,prjquota",
@@ -750,8 +756,13 @@ def mount_record(result, run=None, mounts_path=None):
         return False, error
     stale = _drop_stale_vol00_mounts(result.get("device") or source, mountpoint,
                                      run, mounts_path)
+    # 外置区带卷必须带模式对应的选项：XFS 要 max_open_zones（盘只允许同时
+    # 打开 128 个区带，缺了它多文件并发写会报 too many open zones），
+    # F2FS 要 mode=lfs。开机走的就是这条路径，不传的话重启后选项就丢了。
+    options = BARE_MOUNT_OPTIONS.get(result.get("mode"), "")
+    extra = ["-o", options] if options else []
     code, output = _mount_with_retry(
-        run, ["mount", "-t", fstype, source, mountpoint], mountpoint)
+        run, ["mount", "-t", fstype] + extra + [source, mountpoint], mountpoint)
     if code:
         return False, "挂载 {} 失败：{}".format(
             mountpoint, output or "mount 退出码 {}".format(code))
