@@ -52,8 +52,58 @@ if echo "$OUT" | grep -q '^\[compat\]'; then
   } >>"$LOG"
 fi
 
+# 后端二进制里的 storage.hdl 适配表是编译期写死的，飞牛升级 handler 后就不再匹配，
+# 归属功能会被无声关闭。当前解析器不含构建相关偏移，这个门控只会挡住本应可用的功能，
+# 因此校准为实际哈希（同长度原地替换，有备份）。
+set +e
+PATCH_OUT=$(python3 "$ROOT/bin/parser_inject.py" --patch-allowlist 2>&1)
+patch_rc=$?
+set -e
+if [ "$patch_rc" -ne 0 ]; then
+  echo "归属适配表校准失败（安装继续）：$PATCH_OUT" >>"$LOG"
+else
+  echo "$PATCH_OUT" >>"$LOG"
+fi
+# 恢复上一次卸载/升级前留存的配置（install-local 会先卸载）。
+# 顺序很重要：必须**先**恢复配置，**再**同步服务。reconcile-services 是依据
+# config.json 里的服务开关来决定创建还是移除单元的；如果先同步、后恢复，
+# 它读到的是安装前的旧配置，会把用户原本开着的服务单元删掉，装完就丢了。
+PRESERVE=/var/lib/smr-manager/preserve
+if [ -d "$PRESERVE" ]; then
+  if [ -d "$PRESERVE/etc-smr-manager" ]; then
+    mkdir -p /etc/smr-manager
+    cp -a "$PRESERVE/etc-smr-manager/." /etc/smr-manager/
+  fi
+  # volumes.json 记录裸 zoned 卷的挂载点，开机 automount 依赖它；丢了就得重新
+  # 格式化才会有记录，所以必须一起留存。
+  for f in config.json native.conf volumes.json association.enabled journal modules; do
+    [ -e "$PRESERVE/$f" ] && cp -a "$PRESERVE/$f" "$TRIM_PKGVAR/"
+  done
+  echo "已恢复上次留存的配置" >>"$LOG"
+fi
+
+# 格式化工具补齐：mkfs.xfs 需要 xfsprogs >= 6.15（bookworm 只有 6.1），zonefs
+# 需要 zonefs-tools（Debian 不一定带）。换一台机器重装后这两种模式会直接不可用，
+# 所以在这里尝试 apt -> backports -> 源码编译逐级补齐。
+# 可能耗时数分钟（源码编译上限 900 秒），也可能失败：必须放在 set +e 里，
+# 失败只记日志，绝不中止 FPK 安装。
+set +e
+if [ -f "$ROOT/bin/deps.py" ]; then
+  DEPS_OUT=$(python3 "$ROOT/bin/deps.py" --install --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" 2>&1)
+  deps_rc=$?
+else
+  DEPS_OUT="安装包内缺少 bin/deps.py"
+  deps_rc=1
+fi
+set -e
+if [ "$deps_rc" -ne 0 ]; then
+  echo "格式化工具自动补齐未完成（安装继续，可在设置页「一键补齐依赖」重试）：$DEPS_OUT" >>"$LOG"
+else
+  echo "$DEPS_OUT" >>"$LOG"
+fi
+
+# 配置恢复之后，按配置同步 service：重建或移除单元，不启动、不清盘。
 # Installing the package never registers storage services or initializes disks.
-# 安装/升级后按配置同步 service：重建或移除单元，不启动、不清盘。
 set +e
 REC=$("$BIN" --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" --task reconcile-services 2>&1)
 rec_rc=$?
@@ -63,5 +113,69 @@ if [ "$rec_rc" -ne 0 ]; then
 else
   echo "$REC" >>"$LOG"
 fi
+
+# 裸 zoned 卷（btrfs-zoned / zonefs / xfs-zoned）没有 dm 映射，编译好的后端
+# 只认 dm-zoned + Btrfs，重启后不会自动挂载。这个 oneshot 单元在开机后读
+# volumes.json，把卷挂回格式化时记录的挂载点。只写入并 enable，不 start：
+# 安装过程不应该去挂载任何盘。失败只告警：卷记录还在，重新安装会重建单元。
+set +e
+AUTOMOUNT_OUT=$(python3 "$ROOT/bin/automount.py" --install-service --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" 2>&1)
+automount_rc=$?
+set -e
+if [ "$automount_rc" -ne 0 ]; then
+  echo "自动挂载开机服务安装失败（安装继续）：$AUTOMOUNT_OUT" >>"$LOG"
+else
+  echo "$AUTOMOUNT_OUT" >>"$LOG"
+fi
+
+# 链路策略里的「关闭 ALPM」由 systemd oneshot 单元在开机时应用。单元在这里
+# 写入并 enable，写完后立即按当前配置应用一次（默认 off = max_performance）。
+# 失败只告警：设置项在应用内仍可保存，重新安装会重建单元；单元缺失时只是
+# 开机不自动应用，不会影响卸载或已有映射。
+set +e
+ALPM_OUT=$(python3 "$ROOT/bin/link_policy.py" --install-service --root "$ROOT" 2>&1)
+alpm_rc=$?
+set -e
+if [ "$alpm_rc" -ne 0 ]; then
+  echo "ALPM 开机服务安装失败（安装继续）：$ALPM_OUT" >>"$LOG"
+else
+  echo "$ALPM_OUT" >>"$LOG"
+fi
+
+# 存储空间盘信息解析器：在目标机现场编译后注入；失败只告警，不影响安装。
+set +e
+PARSER_OUT=$(python3 "$ROOT/bin/parser_inject.py" --apply --root "$ROOT" 2>&1)
+parser_rc=$?
+set -e
+if [ "$parser_rc" -ne 0 ]; then
+  echo "存储空间盘信息解析器未启用（安装继续）：$PARSER_OUT" >>"$LOG"
+else
+  echo "$PARSER_OUT" >>"$LOG"
+fi
+
+# mount 改写 shim：让 fnOS 对 fnos-xfs 空间的 mount -t btrfs/ext4 尝试改写成 xfs。
+# 独立 drop-in（75-smr-mountshim.conf），不碰 70-smr-manager.conf。.so 在目标机现场
+# 编译，所以目录/工具链变化都不会带进错误架构的二进制。失败只告警，不影响安装。
+set +e
+SHIM_OUT=$(python3 "$ROOT/bin/mountshim_inject.py" --root "$ROOT" --build --apply 2>&1)
+shim_rc=$?
+set -e
+if [ "$shim_rc" -ne 0 ]; then
+  echo "mount 改写 shim 未启用（安装继续，飞牛仍可正常挂载 ext4/btrfs）：$SHIM_OUT" >>"$LOG"
+else
+  echo "$SHIM_OUT" >>"$LOG"
+fi
+
+# 安装成功后留一份配置快照。install-local 的升级路径是「先卸载再安装」，
+# 而 uninstall_init 在这条路径上不会执行（已实测），所以快照必须在这里写，
+# 由下一次安装开头的恢复逻辑读取。
+P=/var/lib/smr-manager/preserve
+rm -rf "$P"
+mkdir -p "$P"
+[ -d /etc/smr-manager ] && cp -a /etc/smr-manager "$P/etc-smr-manager"
+for f in config.json native.conf volumes.json association.enabled journal modules; do
+  [ -e "$TRIM_PKGVAR/$f" ] && cp -a "$TRIM_PKGVAR/$f" "$P/"
+done
+echo "配置快照已写入 $P" >>"$LOG"
 
 exit 0

@@ -1,4 +1,31 @@
 #!/bin/bash
 set -euo pipefail
-"${TRIM_APPDEST}/bin/smr-manager" --root "$TRIM_APPDEST" --var "$TRIM_PKGVAR" --task unregister
+# 卸载/升级都会先走这里：把配置留存在不受应用目录影响的位置，安装时恢复。
+# 没有这一步时 install-local 的「先卸载再安装」会清空控制器策略和盘登记。
+PRESERVE=/var/lib/smr-manager/preserve
+rm -rf "$PRESERVE"
+mkdir -p "$PRESERVE"
+[ -d /etc/smr-manager ] && cp -a /etc/smr-manager "$PRESERVE/etc-smr-manager"
+for f in config.json native.conf volumes.json association.enabled journal modules; do
+  [ -e "$TRIM_PKGVAR/$f" ] && cp -a "$TRIM_PKGVAR/$f" "$PRESERVE/"
+done
+echo "配置已留存到 $PRESERVE" >&2
+# 应用目录马上会被删除，先移除指向包内脚本的 ALPM 开机单元，避免开机时
+# systemd 去执行已经不存在的脚本。
+python3 "${TRIM_APPDEST}/bin/link_policy.py" --uninstall-service || true
+# 自动挂载单元同样指向包内脚本：先移除，避免开机时执行已删除的脚本。
+python3 "${TRIM_APPDEST}/bin/automount.py" --uninstall-service || true
+# 兜底：脚本缺失或执行失败时单元会残留（开机报错），这里直接清掉。
+if [ -e /etc/systemd/system/smr-manager-automount.service ] ||
+   [ -e /etc/systemd/system/multi-user.target.wants/smr-manager-automount.service ]; then
+  systemctl disable smr-manager-automount.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/smr-manager-automount.service \
+        /etc/systemd/system/multi-user.target.wants/smr-manager-automount.service
+  systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+# 先撤掉解析器 drop-in，否则卸载后 trim_main 的 LD_PRELOAD 会指向已删除的 .so。
+python3 "${TRIM_APPDEST}/bin/parser_inject.py" --remove --root "${TRIM_APPDEST}" || true
+python3 "${TRIM_APPDEST}/bin/mountshim_inject.py" --remove --root "${TRIM_APPDEST}" || true
+python3 "${TRIM_APPDEST}/bin/ata_trace.py" --uninstall-service || true
+"${TRIM_APPDEST}/bin/smr-manager" --root "${TRIM_APPDEST}" --var "$TRIM_PKGVAR" --task unregister
 # Active mappings and filesystems are deliberately preserved.

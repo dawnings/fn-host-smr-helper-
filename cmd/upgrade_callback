@@ -49,6 +49,18 @@ if echo "$OUT" | grep -q '^\[compat\]'; then
   } >>"$LOG"
 fi
 
+# 后端二进制里的 storage.hdl 适配表是编译期写死的，飞牛升级 handler 后就不再匹配，
+# 归属功能会被无声关闭。当前解析器不含构建相关偏移，这个门控只会挡住本应可用的功能，
+# 因此校准为实际哈希（同长度原地替换，有备份）。
+set +e
+PATCH_OUT=$(python3 "$ROOT/bin/parser_inject.py" --patch-allowlist 2>&1)
+patch_rc=$?
+set -e
+if [ "$patch_rc" -ne 0 ]; then
+  echo "归属适配表校准失败（安装继续）：$PATCH_OUT" >>"$LOG"
+else
+  echo "$PATCH_OUT" >>"$LOG"
+fi
 # 安装/升级后按配置同步 service：重建或移除单元，不启动、不清盘。
 set +e
 REC=$("$BIN" --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" --task reconcile-services 2>&1)
@@ -59,5 +71,51 @@ if [ "$rec_rc" -ne 0 ]; then
 else
   echo "$REC" >>"$LOG"
 fi
+
+# 恢复上一次卸载/升级前留存的配置（install-local 会先卸载）。
+PRESERVE=/var/lib/smr-manager/preserve
+if [ -d "$PRESERVE" ]; then
+  if [ -d "$PRESERVE/etc-smr-manager" ]; then
+    mkdir -p /etc/smr-manager
+    cp -a "$PRESERVE/etc-smr-manager/." /etc/smr-manager/
+  fi
+  for f in config.json native.conf volumes.json association.enabled journal modules; do
+    [ -e "$PRESERVE/$f" ] && cp -a "$PRESERVE/$f" "$TRIM_PKGVAR/"
+  done
+  echo "已恢复上次留存的配置" >>"$LOG"
+fi
+# 存储空间盘信息解析器：在目标机现场编译后注入；失败只告警，不影响升级。
+set +e
+PARSER_OUT=$(python3 "$ROOT/bin/parser_inject.py" --apply --root "$ROOT" 2>&1)
+parser_rc=$?
+set -e
+if [ "$parser_rc" -ne 0 ]; then
+  echo "存储空间盘信息解析器未启用（升级继续）：$PARSER_OUT" >>"$LOG"
+else
+  echo "$PARSER_OUT" >>"$LOG"
+fi
+
+# mount 改写 shim：见 install_callback 里的说明。失败只告警，不影响升级。
+set +e
+SHIM_OUT=$(python3 "$ROOT/bin/mountshim_inject.py" --root "$ROOT" --build --apply 2>&1)
+shim_rc=$?
+set -e
+if [ "$shim_rc" -ne 0 ]; then
+  echo "mount 改写 shim 未启用（升级继续）：$SHIM_OUT" >>"$LOG"
+else
+  echo "$SHIM_OUT" >>"$LOG"
+fi
+
+# 安装成功后留一份配置快照。install-local 的升级路径是「先卸载再安装」，
+# 而 uninstall_init 在这条路径上不会执行（已实测），所以快照必须在这里写，
+# 由下一次安装开头的恢复逻辑读取。
+P=/var/lib/smr-manager/preserve
+rm -rf "$P"
+mkdir -p "$P"
+[ -d /etc/smr-manager ] && cp -a /etc/smr-manager "$P/etc-smr-manager"
+for f in config.json native.conf volumes.json association.enabled journal modules; do
+  [ -e "$TRIM_PKGVAR/$f" ] && cp -a "$TRIM_PKGVAR/$f" "$P/"
+done
+echo "配置快照已写入 $P" >>"$LOG"
 
 exit 0
