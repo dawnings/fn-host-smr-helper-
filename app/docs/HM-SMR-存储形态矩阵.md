@@ -62,7 +62,53 @@
 
 **一句话**：新建就上「飞牛空间（XFS）」，小文件多就换「飞牛空间（F2FS）」，两者都别把 Btrfs（zoned）和 zonefs 当日常盘。
 
-## 五、并发与带宽实测
+## 五、权限（ACL）与配额
+
+飞牛给每个用户目录（`/volN/1000`）和团队目录（`/volN/@team`）写两类数据：
+**trimacl 扩展属性**（权限位）和 **project ID**（配额记账）。
+
+| 格式 | trimacl 权限 | project ID 配额 | 实测/依据 |
+|---|---|---|---|
+| 飞牛空间（BTRFS） | ✔ 内核原生 | ✔ qgroups | 飞牛的 trimacl 内核补丁就是给 btrfs/ext4 写的 |
+| 飞牛空间（XFS） | ✔ 经兼容层映射 | ⚠ 能设 ID，限额不生效 | 内核：`XFS (dm-4): Cannot turn on quotas for realtime filesystem`；`xfs_info` 显示 `zoned=1`，区带盘即 realtime device |
+| 飞牛空间（F2FS） | ✔ 经兼容层映射 | ✔ 需 mkfs 开特性 | 不开 `project_quota` 时 `chattr -p` 返回 EOPNOTSUPP |
+| 外置（XFS/F2FS/Btrfs/zonefs） | — | — | 挂 `/vol00`，不参与飞牛权限体系 |
+
+### f2fs 的 project_quota 特性（重要）
+
+`mkfs.f2fs` 默认**不开** project quota。不开的下场：
+
+```
+chattr: Operation not supported while setting project on /vol6/1000
+```
+
+飞牛给用户目录设 project ID 失败 → 用户目录、团队目录、应用目录全都建不出来。
+这个特性**只能在 mkfs 时决定，事后无法补**，卷建错只能重新格式化。
+本应用从 0.1.33 起自动带 `-O extra_attr,project_quota`，挂载带 `prjquota`。
+
+验证方法（应当输出 `TrimACLConvSucc`）：
+
+```
+journalctl -b | grep -E 'StartTrimACLConv|TrimACLConvSucc'
+getfattr -d -m - /volN/1000          # 应看到 user.smr_trim_acl
+getfattr -d -m - /volN/@team         # 应看到 trusted.trim_team_id + user.smr_trim_acl
+chattr -p 1000 /volN/1000            # rc=0
+```
+
+### XFS 的配额限制（内核硬限制）
+
+```
+XFS (dm-4): EXPERIMENTAL zoned RT device feature enabled. Use at your own risk!
+XFS (dm-4): 51632 zones of 65536 blocks (128 max open zones)
+XFS (dm-4): Cannot turn on quotas for realtime filesystem
+```
+
+区带盘被 XFS 当作 realtime device，而 XFS 不允许在 RT 文件系统上启用配额。
+挂载时传 `prjquota` 会被静默忽略，`/proc/mounts` 仍显示 `noquota`。
+**后果**：权限位和 project ID 都能写，飞牛建目录正常，但**容量限额不会生效**。
+要限额必须用 btrfs。
+
+## 六、并发与带宽实测
 
 三块 SMR 盘**同时**顺序读写（各 4 GB），全部挂在一张 YLB3118 上：
 
@@ -81,14 +127,14 @@
 结论：x2 链路（约 2 GB/s 理论）远未饱和，三块盘各自跑满单盘顺序带宽；同时压测**没有触发任何掉盘**。
 这也再次印证：掉盘是**供电 / 背板**问题，不是链路带宽或 HBA 芯片问题。
 
-## 六、掉盘排查顺序
+## 七、掉盘排查顺序
 
 1. **先看 SMART 的 `Power_Cycle_Count` 是否在涨** —— 涨 = 掉电。
 2. **看盘侧 CRC（属性 199）和驱动侧 reset** —— 如果两者都不涨，而盘却掉了，就是供电瞬态，换线没有意义。
 3. **看是否多块盘同一秒掉** —— 同一控制器上多盘同时掉，指向共享供电或背板。
 4. **加盘前估 PSU 浪涌** —— 14TB 企业盘启动电流大，多盘同时上电是最大压力点。
 
-## 七、已知问题与限制
+## 八、已知问题与限制
 
 - **F2FS 预占 190 GB** 会被飞牛算成已用，`df` 看到 190G/13T 是正常的。
 - **飞牛空间不支持 prjquota**（XFS/F2FS 均无对应语义），飞牛配额界面不可用。

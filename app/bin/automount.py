@@ -81,9 +81,12 @@ FNOS_XFS = "fnos-xfs"
 FNOS_F2FS = "fnos-f2fs"
 FNOS_MODES = (FNOS_XFS, FNOS_F2FS)
 FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs"}
+# 与 force_initialize.FNOS_MOUNT_OPTIONS 保持一致：prjquota 是必需的。
+# 飞牛给用户目录设 project ID 做配额，不挂 prjquota 时 f2fs 会 EOPNOTSUPP，
+# 用户目录和团队目录都建不出来。
 FNOS_MOUNT_OPTIONS = {
-    FNOS_XFS: "noquota,max_open_zones=128",
-    FNOS_F2FS: "mode=lfs",
+    FNOS_XFS: "prjquota,max_open_zones=128",
+    FNOS_F2FS: "mode=lfs,prjquota",
 }
 DM_DIR = Path("/dev/mapper")
 DM_NAME_RE = re.compile(r"^trim_[0-9a-f_]+-0$")

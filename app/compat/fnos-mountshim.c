@@ -76,7 +76,7 @@
 #define F2FS_MAGIC_3 0xF2
 #define DM_NAME_PREFIX "trim_"
 
-static const char *SHIM_OPT_BASE = "noquota";
+static const char *SHIM_OPT_BASE = "prjquota";
 static const char *SHIM_OPT_ZONED = "max_open_zones=128";
 
 /* Test hooks: -1/NULL means "ask the real system". */
@@ -494,7 +494,7 @@ static int shim_plan(char *const argv[], const char *prog,
     } else if (shim_is_f2fs(device)) {
         target_fstype = "f2fs";
         /* f2fs 没有 noquota / max_open_zones；区带上必须用 lfs 模式。*/
-        base_option = "";
+        base_option = "prjquota";
         zoned_option = "mode=lfs";
     } else {
         if (reason)

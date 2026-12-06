@@ -203,11 +203,25 @@
     </table>
     <p class="hint">单位 MiB/s。「飞牛空间」用 dm-linear，实测零开销，性能与同文件系统的外置形态一致。</p>
 
+    <h3>权限（ACL）与配额：各格式能用到什么程度</h3>
+    <p>飞牛给每个用户目录（/vol&lt;N&gt;/1000）和团队目录（/vol&lt;N&gt;/@team）写权限数据，靠两样东西：<b>trimacl 扩展属性</b>（权限位）和 <b>project ID</b>（配额记账）。这两样在不同文件系统上支持程度不一样，选之前必须知道：</p>
+    <table class="help-table">
+      <tr><th>格式</th><th>trimacl 权限</th><th>project ID 配额</th><th>说明</th></tr>
+      <tr><td>飞牛空间（BTRFS）</td><td>✔ 内核原生</td><td>✔ qgroups</td><td>飞牛本来就是给 btrfs 和 ext4 做的，这条完全原生，最稳</td></tr>
+      <tr><td>飞牛空间（XFS）</td><td>✔ 经兼容层映射</td><td>⚠ 能设 ID，<b>限额不生效</b></td><td>区带盘被内核当作 realtime device，XFS 拒绝在 RT 上启用配额；内核日志会写 Cannot turn on quotas for realtime filesystem</td></tr>
+      <tr><td>飞牛空间（F2FS）</td><td>✔ 经兼容层映射</td><td>✔ 但要 mkfs 时开 project_quota</td><td>本应用会自动带 -O extra_attr,project_quota</td></tr>
+      <tr><td>外置（XFS / F2FS / Btrfs / zonefs）</td><td>—</td><td>—</td><td>挂在 /vol00，不进飞牛「存储空间管理」，不参与它的权限体系</td></tr>
+    </table>
+    <p><b>f2fs 的坑</b>：如果文件系统不是用本应用建的（比如手动 mkfs.f2fs 没带 <span class="mono">-O extra_attr,project_quota</span>），飞牛设 project ID 会直接失败，日志里是 <span class="mono">chattr: Operation not supported while setting project</span>，后果是<b>用户目录建不出来、团队目录建不出来、应用用不了目录</b>。这个特性只能在 mkfs 时决定，事后补不了，卷建错了只能重新格式化。</p>
+    <p><b>XFS 的坑</b>：区带模式的 XFS 不支持配额记账（内核硬限制，不是我们能绕过的）。权限位和 project ID 都能写，飞牛建目录也正常，但设的容量限额不会真正生效。要限额就必须用 btrfs。</p>
+
     <h3>我推荐怎么用</h3>
     <p><b>新建盘就上「飞牛空间（XFS）」</b> —— 写读都在 230+ MiB/s、写放大 1.00×、删除完全回收，是七种里唯一三项全优的；而且只有 /vol&lt;N&gt; 才能被飞牛 App 和共享识别。<br>
     只是自己用、不需要飞牛管理，选 <b>「XFS（zoned）」</b>，少一层依赖。<br>
     盘上主要是<b>大量小文件</b>（照片缩略图、文档、代码），换 <b>「飞牛空间（F2FS）」</b>，2000 个小文件 0.2 秒 vs XFS 的 0.7 秒。<br>
     <b>不要用 Btrfs（zoned）</b>，也不要把 zonefs 当日常盘。</p>
+    <p><b>如果容量限额对你重要</b>（多用户各自限配额），那就只能用 <b>飞牛空间（BTRFS）</b> —— 它是唯一能让飞牛配额真正生效的格式，代价是写入要穿过 dm-zoned 的区带映射，大文件复制会慢。反过来，如果你只关心「谁能访问哪些目录」而不设容量上限，XFS 就够了，权限位完全正常。</p>
+    <p><b>如果要做只写不删的归档</b>（监控录像、素材库），btrfs 直接建区带（外置栏的 Btrfs（zoned））最接近原生，权限走内核原生路径；但填充超过 65% 再删东西就会 ENOSPC 死锁。</p>
 
     <h3>挂载与解除链接</h3>
     <p>外置卷可直接在本应用挂载或「解除链接」。解除前请关闭正在访问目录的应用、终端和文件共享；完成后界面会重新核对挂载状态。若仍被占用，会保留已挂载状态并显示原因。飞牛空间的挂载点由飞牛管，请在飞牛「存储空间管理」中卸载。</p>

@@ -503,7 +503,7 @@ def _format_zoned(device, serial, model, mode, dm, root):
     elif mode == F2FS_ZONED:
         # -m is what makes mkfs.f2fs write zoned metadata; without it the
         # format is refused on a host-managed device.
-        run(["mkfs.f2fs", "-m", "-f", target], timeout=1800)
+        run(["mkfs.f2fs", "-m", "-f", "-O", F2FS_FEATURES, target], timeout=1800)
     else:
         raise ValueError("请选择格式化用途。")
     run(["udevadm", "settle", "--timeout=10"], check=False)
@@ -534,14 +534,26 @@ def _format_zoned(device, serial, model, mode, dm, root):
 VOL_PREFIX = "/vol"
 MAPPER_DIR = Path("/dev/mapper")
 DM_NAME_RE = re.compile(r"^trim_[0-9a-f_]+-0$")
-# Verified mount options: noquota keeps XFS from enabling quota on a device
-# fnOS expects to manage, max_open_zones keeps the zone write pointer count
-# within what the drive allows when several files are written at once.
-# xfs 需要 noquota 和区带并发上限；f2fs 在区带上必须用 lfs 模式，它没有
-# max_open_zones 这个参数。
+# 必须带 prjquota。
+#
+# 飞牛会给每个用户目录（/volN/1000）设一个 project ID 来做配额，靠的是
+# FS_IOC_FSSETXATTR。不挂 prjquota 时这个调用在 f2fs 上直接 EOPNOTSUPP，
+# 日志里表现为 `chattr: Operation not supported while setting project`，
+# 后果是用户目录建不出来、团队目录建不出来、应用用不了目录。
+#
+# f2fs 光挂 prjquota 还不够：文件系统本身要用 mkfs.f2fs -O extra_attr,project_quota
+# 创建，否则内核认为它不支持项目配额，挂载时 prjquota 也会被忽略。
+#
+# max_open_zones 限制同时打开的区带数（盘只允许 128 个），只在区带设备上加；
+# f2fs 没有这个参数，它在区带上靠 mode=lfs。
+# f2fs 必须显式创建 project_quota 特性，否则内核不认 prjquota 挂载选项，
+# 飞牛设 project ID 会失败（见下面 FNOS_MOUNT_OPTIONS 的说明）。
+# extra_attr 用来存 project ID 需要的扩展属性，两者要一起开。
+F2FS_FEATURES = "extra_attr,project_quota"
+
 FNOS_MOUNT_OPTIONS = {
-    FNOS_XFS: "noquota,max_open_zones=128",
-    FNOS_F2FS: "mode=lfs",
+    FNOS_XFS: "prjquota,max_open_zones=128",
+    FNOS_F2FS: "mode=lfs,prjquota",
 }
 MOUNT_BACKUP_DIR = Path("/tmp")
 MOUNT_BACKUP_KEEP = 3
@@ -1093,7 +1105,7 @@ def _format_fnos_space(device, serial, model, var, mode=FNOS_XFS):
 
         if mode == FNOS_F2FS:
             # -m 是"按区带布局"，缺了它 mkfs.f2fs 会拒绝 host-managed 设备。
-            run(["mkfs.f2fs", "-m", "-f", mapper], timeout=1800)
+            run(["mkfs.f2fs", "-m", "-f", "-O", F2FS_FEATURES, mapper], timeout=1800)
         else:
             run(["mkfs.xfs", "-f", mapper], timeout=1800)
         run(["udevadm", "settle", "--timeout=10"], check=False)
