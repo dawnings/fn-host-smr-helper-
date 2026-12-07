@@ -93,6 +93,51 @@ python3 /usr/local/apps/@appcenter/smr-manager/bin/parser_inject.py --patch-allo
 C++ 符号缺失会自动跳过注入，不会破坏 `trim_main`），再决定要不要校准适配表。
 
 
+## 打包与签名
+
+自 2026-12 起飞牛要求 FPK 带开发者证书签名，未签名包在支持的设备上会提示
+「未经验证应用」，上架审核也会被拒。
+
+### 工具版本
+
+需要 **fnpack 1.3.4 及以上** —— 旧版（1.2.3）没有 `cert` 子命令，也没有签名能力。
+
+macOS Apple Silicon：
+
+```bash
+curl -L -o fnpack https://static2.fnnas.com/fnpack/fnpack-1.3.4-darwin-arm64
+chmod +x fnpack && sudo mv fnpack /usr/local/bin/fnpack
+```
+
+### 首次导入证书
+
+```bash
+fnpack cert import -key ./developer.key -crt ./developer.crt
+fnpack cert status
+```
+
+`cert status` 会显示 subject、有效期和文件位置。证书装在
+`~/Library/Application Support/fnpack/certificates/`；导入只做本地校验。
+
+### 打包
+
+```bash
+fnpack build
+```
+
+导入过证书后默认签名。产物里应出现签名元数据，没有就说明工具不是签名版：
+
+```
+META-INF/developer.crt
+META-INF/signature.json      RSA-SHA256 + certificate_sha256
+META-INF/checksums.json
+```
+
+`fnpack build --nosign` 仅用于本地调试，不能上架。也可显式指定证书：
+
+```bash
+fnpack build --key ./developer.key --cert ./developer.crt
+```
 ## socket 暴露面
 
 应用**不监听任何 TCP 端口**，只用两个 Unix domain socket：

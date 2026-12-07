@@ -355,7 +355,12 @@
     } catch (_) {
       data = null;
     }
-    if (!response.ok || (data && data.ok === false)) {
+    /* ok:false 有两种完全不同的含义，不能一律当成请求失败：
+       —— 带 error 的是真失败（后端拒绝了请求）；
+       —— 不带 error 的是业务状态，例如 deps-status 的 ok 表示「工具是否
+          全部就绪」，缺一个工具就是 false，但响应本身完全正常。原来一律抛
+          错，界面就显示成「请求失败（HTTP 200）」，把可用的报告丢掉了。 */
+    if (!response.ok || (data && data.ok === false && data.error)) {
       throw new Error((data && data.error) || '请求失败（HTTP ' + response.status + '）');
     }
     return data;

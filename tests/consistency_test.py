@@ -192,6 +192,15 @@ _detail_like = {'detail', 'service', 'policy'}
 _missing = [t for t in _types if t not in _handled and t not in _detail_like]
 check('状态表里的动作类型都有处理函数', not _missing, _missing)
 
+
+# apiFetch 不能把「业务状态 ok:false」当成请求失败。deps-status 的 ok 表示
+# 工具是否全部就绪，缺工具时是 false 但响应完全正常；一律抛错会让界面显示
+# 「请求失败（HTTP 200）」，把可用的报告丢掉。
+_js2 = open('app/www/app.js', encoding='utf-8').read()
+check('ok:false 只在带 error 时才抛错',
+      'data.ok === false && data.error' in _js2)
+check('apiFetch 仍按 HTTP 状态抛错', '!response.ok ||' in _js2)
+
 print()
 print("{}/{} passed, {} failed".format(passed, passed, failed))
 sys.exit(0 if failed == 0 else 1)
