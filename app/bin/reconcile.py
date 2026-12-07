@@ -251,6 +251,12 @@ def _real(path):
         return ""
 
 
+# 飞牛空间的 mode 由 mapper 上的实际文件系统决定，不能一律当成 fnos-xfs：
+# 用错模式挂载会直接失败（拿 xfs 去挂 f2fs 盘），而重建记录的场合正是
+# volumes.json 已经丢了、最需要它正确的时候。
+FNOS_BY_FSTYPE = {"xfs": FNOS_XFS, "f2fs": FNOS_F2FS, "btrfs": FNOS_BTRFS}
+
+
 def derive(var):
     """Return (records, warnings).  Records are what volumes.json should hold."""
     records = {}
@@ -316,12 +322,58 @@ def derive(var):
             warnings.append("{}: {} 的 comment 不以 {} 开头（{!r}），不像本应用写入。"
                             .format(serial, dm, SMR_MARK, comment[:32]))
             continue
-        records[serial] = {"mode": FNOS_XFS, "dm": dm, "mount_id": vol_id,
+        fstype = mapper_fstype(dm)
+        mode = FNOS_BY_FSTYPE.get(fstype)
+        if not mode:
+            warnings.append("{}: 读不出 {} 的文件系统类型（{!r}），按 xfs 记录，"
+                            "请在界面上核对模式。".format(serial, dm, fstype))
+            mode = FNOS_XFS
+        records[serial] = {"mode": mode, "dm": dm, "mount_id": vol_id,
                            "mountpoint": where[0], "uuid": catalog[serial]["uuid"],
                            "disk": catalog[serial]["by_id"],
                            "sectors": sectors_of(catalog[serial], dm), "zoned": ""}
 
+    # 还有一种情况：dm 映射已经不在了，但 mount 表里的行还留着。
+    #
+    # 典型场景是卸载应用后重启 —— 开机时没人重建 dm-linear，飞牛那行指向的
+    # /dev/mapper/trim_... 不存在，空间挂不上。这时盘的物理设备还在，行里的
+    # comment 就是 SMR-<序列号>，能凭它把记录补回来，重装后点「恢复映射」
+    # 即可复原，不需要重新格式化。
+    done = set(records)
+    for vol_id, (row_uuid, comment) in sorted(rows.items()):
+        if row_uuid in dms:
+            continue                      # 映射还在，前面已经处理过
+        if not comment.startswith(SMR_MARK):
+            continue
+        serial = comment[len(SMR_MARK):].strip()
+        if not serial or serial in done:
+            continue
+        info = catalog.get(serial)
+        if not info:
+            warnings.append("mount 表第 {} 行写着 {}，但这块盘不在了，跳过。"
+                            .format(vol_id, serial))
+            continue
+        if not (row_uuid.startswith("trim_") and row_uuid.endswith("-0")):
+            continue
+        records[serial] = {"mode": FNOS_XFS, "dm": row_uuid, "mount_id": vol_id,
+                           "mountpoint": "{}{}".format(VOL_PREFIX, vol_id),
+                           "uuid": info["uuid"], "disk": info["by_id"],
+                           "sectors": info.get("sectors") or 0, "zoned": ""}
+        warnings.append("{}: 映射已丢失，已按 mount 表第 {} 行补回记录"
+                        "（模式待核对，重装后点「恢复映射」即可挂回）。"
+                        .format(serial, vol_id))
+
     return records, warnings
+
+
+def mapper_fstype(dm):
+    """Return the filesystem type sitting on /dev/mapper/<dm>.
+
+    裸盘的 fstype 拿不到飞牛空间的文件系统——它建在 dm 映射上，不是盘上。
+    重建记录时必须看 mapper 自己，否则只能猜。
+    """
+    result = run(["blkid", "-s", "TYPE", "-o", "value", "/dev/mapper/" + dm])
+    return (result.stdout or "").strip()
 
 
 def dm_devices():
