@@ -102,6 +102,23 @@ for label in MUTATING.values():
     check("审计覆盖 " + label, label in audits, audits)
 
 print()
+print("== 仅管理员可写 ==")
+check("识别 isadmin 头", "ADMIN_HEADER = \"X-Trim-Isadmin\"" in src)
+check("识别 userid 头", "USER_HEADER = \"X-Trim-Userid\"" in src)
+check("有 is_admin 解析", "def is_admin" in src)
+check("写方法集合完整", all(m in src for m in ['"POST"', '"PUT"', '"DELETE"']))
+check("有 admin_allowed", "def admin_allowed" in src)
+check("dispatch 在路由前校验", "if not self.admin_allowed():" in src)
+check("非管理员写操作 403", "Only administrators may change anything" in src)
+check("拒绝时留审计", 'audit("denied-nonadmin"' in src)
+check("有逃生阀", '"allow-nonadmin-write"' in src)
+# 只读不限制：写方法集合之外直接放行
+admin_body = src[src.index("def admin_allowed"):src.index("def peer_allowed")]
+check("只读请求不受限", "if self.command not in WRITE_METHODS:\n            return True" in admin_body)
+# 缺头必须拒绝，不能当成放行
+check("缺头不放行", "is_admin(self.headers)" in admin_body)
+check("审计记录用户身份", "user={} role={}" in src)
+print()
 print("== 关连接，凭据才对得上 ==")
 check("close_connection 关闭", "self.close_connection = True" in src)
 check("有请求超时", "settimeout(30)" in src)

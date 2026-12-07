@@ -63,6 +63,21 @@ def describe_socket(path, label):
               flush=True)
 
 
+# 飞牛门户在转发前注入的身份头（从生产后端的二进制里取到的确切名字）：
+# x-trim-isadmin 取值 true/1 表示当前登录用户是管理员，x-trim-userid 是用户 id。
+# 磁盘操作全是管理员级别的动作，所以写操作要求 isadmin，只读不限制。
+ADMIN_HEADER = "X-Trim-Isadmin"
+USER_HEADER = "X-Trim-Userid"
+ADMIN_VALUES = {"true", "1", "yes"}
+WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def is_admin(headers):
+    """Whether the portal says the caller is an administrator."""
+    value = (headers.get(ADMIN_HEADER) or "").strip().lower()
+    return value in ADMIN_VALUES
+
+
 def peer_credential(sock):
     """Return (uid, gid, pid) of the process on the other end, or None."""
     try:
@@ -213,8 +228,37 @@ class Handler(BaseHTTPRequestHandler):
         the fnOS web tier or from some other local process.
         """
         uid, gid, pid = self.peer if self.peer else ("?", "?", "?")
-        print("audit: action={} uid={} gid={} pid={} {}".format(
-            action, uid, gid, pid, detail), flush=True)
+        # 门户注入的登录用户：要知道是哪个人点的，不只是哪个进程。
+        user = (self.headers.get(USER_HEADER) or "-").strip() or "-"
+        role = "admin" if is_admin(self.headers) else "user"
+        print("audit: action={} user={} role={} uid={} gid={} pid={} {}".format(
+            action, user, role, uid, gid, pid, detail), flush=True)
+
+    def admin_allowed(self):
+        """Only administrators may write.
+
+        飞牛门户会在转发的每个请求上注入 X-Trim-Isadmin / X-Trim-Userid。写操作
+        全是管理员级别的（格式化、挂载、重建映射、装依赖），所以要求 isadmin。
+        只读请求不限制，普通用户仍然能看状态。
+
+        两种情况都拒绝，没有「缺头就放行」：
+          - 头存在但不是管理员值；
+          - 头缺失。fnOS 每个代理请求都会带，缺了说明不是从门户来的。
+
+        逃生阀：飞牛版本差异导致门户不注入时，界面会完全无法保存。放一个
+        allow-nonadmin-write 标记文件可以临时放行，并逐条告警。
+        """
+        if self.command not in WRITE_METHODS:
+            return True
+        if is_admin(self.headers):
+            return True
+        if (self.server.var / "allow-nonadmin-write").exists():
+            print("警告：{} 以非管理员身份尝试写操作，因存在 allow-nonadmin-write "
+                  "标记而放行。".format(self.address_string()), flush=True)
+            return True
+        self.audit("denied-nonadmin", "method={} path={}".format(
+            self.command, urlsplit(self.path).path))
+        return False
 
     def peer_allowed(self):
         """Only root may drive this socket.
@@ -252,6 +296,9 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         if not self.peer_allowed():
             self.send_error(403, "This socket is root only")
+            return
+        if not self.admin_allowed():
+            self.send_error(403, "Only administrators may change anything")
             return
         path = urlsplit(self.path).path
         if path in ASSOCIATION_ROUTES:
