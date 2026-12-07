@@ -176,23 +176,27 @@
     <p>概览只列要处理的事。每块盘一行，右边那个按钮就是当前该做的操作，技术参数和危险操作收在行内，点开才显示。</p>
 
     <h3>选哪种格式</h3>
-    <p>格式化弹窗分两个页签，问的其实是「这块盘归谁管」。</p>
+    <p>格式化弹窗分两个页签，问的其实是「这块盘归谁管」。飞牛空间会出现在飞牛「存储空间管理」里，能被飞牛 App、共享、权限识别，挂载点是 /vol&lt;N&gt;；外置格式挂到 /vol00，由本应用管理，飞牛看不到。</p>
     <table class="help-table">
-      <tr><th>格式</th><th>位置</th><th>顺序写</th><th>删除</th><th>团队空间</th></tr>
-      <tr><td>飞牛空间（XFS）</td><td>/vol&lt;N&gt;</td><td>234 MiB/s</td><td>正常</td><td>✗</td></tr>
-      <tr><td>飞牛空间（F2FS）</td><td>/vol&lt;N&gt;</td><td>204 MiB/s</td><td>正常</td><td>✗</td></tr>
-      <tr><td>飞牛空间（BTRFS 区带）</td><td>/vol&lt;N&gt;</td><td>接近盘速</td><td>✗ 见下</td><td>✓</td></tr>
-      <tr><td>飞牛空间（BTRFS）</td><td>/vol&lt;N&gt;</td><td>慢</td><td>正常</td><td>✓</td></tr>
-      <tr><td>XFS / F2FS（zoned）</td><td>/vol00</td><td>同上</td><td>正常</td><td>—</td></tr>
-      <tr><td>Btrfs（zoned）</td><td>/vol00</td><td>接近盘速</td><td>✗ 见下</td><td>—</td></tr>
-      <tr><td>zonefs</td><td>/vol00</td><td>最快</td><td>✗ 不能删</td><td>—</td></tr>
+      <tr><th>格式</th><th>位置</th><th>适合</th><th>限制</th></tr>
+      <tr><td>飞牛空间（XFS）</td><td>/vol&lt;N&gt;</td><td>影视库、备份、大文件长期存放，可反复增删</td><td>无团队空间、无容量限额</td></tr>
+      <tr><td>飞牛空间（F2FS）</td><td>/vol&lt;N&gt;</td><td>照片、文档、代码这类大量小文件</td><td>无团队空间、无容量限额；预占约 190 GB</td></tr>
+      <tr><td>飞牛空间（BTRFS 区带）</td><td>/vol&lt;N&gt;</td><td>要团队空间或容量限额、以写入为主（监控、素材入库）</td><td>填到约 65% 后再删会死锁</td></tr>
+      <tr><td>飞牛空间（BTRFS）</td><td>/vol&lt;N&gt;</td><td>要团队空间、又会反复删改的库</td><td>写入慢，大文件复制明显变慢</td></tr>
+      <tr><td>XFS / F2FS（zoned）</td><td>/vol00</td><td>同对应的飞牛空间，但不需要飞牛共享与权限</td><td>飞牛 App、共享看不到</td></tr>
+      <tr><td>Btrfs（zoned）</td><td>/vol00</td><td>只写不删的长期归档</td><td>填到约 65% 后再删会死锁</td></tr>
+      <tr><td>zonefs</td><td>/vol00</td><td>写一次、读很多的固定归档</td><td>不能删文件；容量只有 128.7 GiB</td></tr>
     </table>
-    <p>「飞牛空间」出现在飞牛「存储空间管理」里，能被飞牛 App、共享、权限识别，挂载点是 /vol&lt;N&gt;。外置格式挂到 /vol00，由本应用管理，飞牛看不到。</p>
+    <p>拿不准就选<b>飞牛空间（XFS）</b>：覆盖面最广，只有团队空间和容量限额用不了。盘上主要是小文件就换 F2FS。要团队空间就从两种 BTRFS 里选。</p>
 
-    <h3>三件要知道的事</h3>
-    <p><b>XFS 和 F2FS 建不了团队空间，也设不了容量限额。</b>飞牛建团队空间、设限额时都会调限额函数，那个函数只认 btrfs 和 ext4。要这两项功能只能选 btrfs。普通用户目录、共享、读写删都不受影响。</p>
-    <p><b>btrfs 区带模式不能填满再删。</b>填充到约 65% 后再删东西会 ENOSPC 死锁，删不掉只能重格式化。做归档可以；做影视库请用「飞牛空间（BTRFS）」，它删除正常但写入慢。</p>
-    <p><b>zonefs 不能删文件</b>（rm 报 EPERM），可用容量只有 128.7 GiB。只适合写一次、读很多的归档。</p>
+    <h3>团队空间和容量限额</h3>
+    <p>飞牛建团队空间、设容量限额时都会调限额函数，那个函数只认 btrfs 和 ext4。所以在 XFS、F2FS 空间上这两项用不了，普通用户目录、共享、读写删都不受影响。</p>
+    <p>要团队空间只能选 btrfs，两条路各有代价：</p>
+    <table class="help-table">
+      <tr><th>你的情况</th><th>选</th><th>代价</th></tr>
+      <tr><td>会反复增删（影视库、素材反复替换）</td><td>飞牛空间（BTRFS）</td><td>写入慢，大文件复制明显变慢</td></tr>
+      <tr><td>只写不删（监控、归档）</td><td>飞牛空间（BTRFS 区带）</td><td>填到约 65% 后再删会死锁</td></tr>
+    </table>
 
     <h3>挂载、改名、卸载</h3>
     <p>外置卷在这里挂载或解除链接。解除前先关掉正在用这个目录的程序和共享，占用着会失败并提示原因。外置卷可以自定义 /vol00 下的目录名，也能随时改名：只换目录名，不动盘上数据。</p>

@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.2.3';
+  const PACKAGE_VERSION = '0.2.4';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -186,57 +186,58 @@
   const FALLBACK_FORMAT_MODES = [
     {
       id: 'xfs-zoned', label: 'XFS（zoned）',
-      desc: '裸盘 mkfs.xfs，挂到 /vol00。',
-      perf: '顺序写 234 MiB/s，写放大 1.00×，删除完全回收。',
+      desc: '裸盘 XFS，挂到 /vol00。',
+      perf: '影视库、备份、大文件长期存放，可反复增删。不需要飞牛共享时选它。',
+      warning: '飞牛 App 和共享看不到这个目录。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'btrfs-zoned', label: 'Btrfs（zoned）',
-      desc: '裸盘 mkfs.btrfs，挂到 /vol00。',
-      perf: '顺序写接近盘速，随机写受区带顺序限制。',
-      warning: '反复增删后空间无法回收，填到约 65% 再删会 ENOSPC 死锁。',
+      desc: '裸盘 btrfs，挂到 /vol00。',
+      perf: '只写不删的长期归档，比如监控录像、素材入库。',
+      warning: '填到约 65% 后再删会死锁，只能重新格式化。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'zonefs', label: 'zonefs',
       desc: '每个区带是一个只能追加写的文件。',
-      perf: '开销最小，最接近裸盘顺序写。',
-      warning: '不能删文件（EPERM），可用容量只有 128.7 GiB。只适合归档。',
+      perf: '写一次、读很多的固定归档。',
+      warning: '不能删文件，容量只有 128.7 GiB。不适合日常使用。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'f2fs-zoned', label: 'F2FS（zoned）',
-      desc: '裸盘 mkfs.f2fs，LFS 模式。',
-      perf: '写 204 MiB/s，2000 个小文件 0.2 秒（XFS 0.7 秒）。',
-      warning: '预占约 190 GB；O_DIRECT 写和读略低于 XFS。',
+      desc: '裸盘 F2FS，LFS 模式，挂到 /vol00。',
+      perf: '照片、文档、代码这类大量小文件。',
+      warning: '预占约 190 GB；飞牛 App 和共享看不到这个目录。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'native', label: '飞牛原生空间（BTRFS）',
-      desc: 'dm-zoned + LVM + Btrfs。',
-      perf: '兼容性最好，但写入要穿区带映射。',
-      warning: '随机区回收会写放大，大文件复制可能很慢。只建议给已有旧卷用。',
+      desc: 'dm-zoned + LVM + Btrfs。飞牛建成这个结构。',
+      perf: '要团队空间、又会反复删改的库。',
+      warning: '写入慢，大文件复制明显变慢。只建议给已有旧卷继续用。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'fnos-xfs', label: '飞牛原生空间（XFS）',
-      desc: 'dm-linear + XFS，在飞牛里显示为 /vol<N>，硬盘页认成员盘。',
-      perf: '顺序写 234 MiB/s，写放大 1.00×，删除完全回收。新盘首选。',
+      desc: 'dm-linear + XFS，飞牛里显示为 /vol<N>，硬盘页认成员盘。',
+      perf: '影视库、备份、大文件长期存放，可反复增删。新盘首选。',
       warning: '建不了团队空间，也设不了容量限额。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'fnos-f2fs', label: '飞牛原生空间（F2FS）',
-      desc: 'dm-linear + F2FS，在飞牛里显示为 /vol<N>。',
-      perf: '写 204 MiB/s，小文件比 XFS 快 3.5 倍。',
-      warning: '建不了团队空间，也设不了容量限额；预占约 190 GB。',
+      desc: 'dm-linear + F2FS，飞牛里显示为 /vol<N>。',
+      perf: '照片、文档、代码这类大量小文件。',
+      warning: '建不了团队空间和容量限额；预占约 190 GB。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
       id: 'fnos-btrfs', label: '飞牛原生空间（BTRFS 区带）',
-      desc: 'dm-linear + btrfs 建在区带上，在飞牛里显示为 /vol<N>。',
-      perf: '写入接近盘速，支持团队空间和容量限额。',
-      warning: '填到约 65% 后再删会 ENOSPC 死锁，只适合只写不删的归档。',
+      desc: 'dm-linear + btrfs 建在区带上，飞牛里显示为 /vol<N>。',
+      perf: '要团队空间或容量限额、且以写入为主的卷，比如监控、素材入库。',
+      warning: '填到约 65% 后再删会死锁。会反复增删请改用飞牛原生空间（BTRFS）。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     }
   ];
