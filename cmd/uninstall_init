@@ -28,4 +28,18 @@ python3 "${TRIM_APPDEST}/bin/parser_inject.py" --remove --root "${TRIM_APPDEST}"
 python3 "${TRIM_APPDEST}/bin/mountshim_inject.py" --remove --root "${TRIM_APPDEST}" || true
 python3 "${TRIM_APPDEST}/bin/ata_trace.py" --uninstall-service || true
 "${TRIM_APPDEST}/bin/smr-manager" --root "${TRIM_APPDEST}" --var "$TRIM_PKGVAR" --task unregister
+# 停掉本应用的进程：残留进程会继续持有磁盘任务锁（flock /run/smr-manager.lock），
+# 卸载后再次安装就会报「另一个磁盘任务正在运行」。
+if [ -f "$TRIM_PKGVAR/server.pid" ]; then
+  pid="$(head -n 1 "$TRIM_PKGVAR/server.pid" 2>/dev/null | tr -d '[:space:]')"
+  if [ -n "$pid" ]; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+fi
+pkill -f "$TRIM_APPDEST/bin/usb-gateway.py" 2>/dev/null || true
+pkill -f "$TRIM_APPDEST/bin/smr-manager" 2>/dev/null || true
+rm -f "$TRIM_PKGVAR/server.pid" 2>/dev/null || true
+
 # Active mappings and filesystems are deliberately preserved.

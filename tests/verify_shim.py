@@ -24,8 +24,8 @@ import subprocess
 import sys
 import time
 
-VAR = "/usr/local/apps/@appdata/smr-manager"
-ROOT = "/usr/local/apps/@appcenter/smr-manager"
+VAR = "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper"
+ROOT = "/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper"
 SHIM_NAME = "fnos-mountshim.so"
 LOG_PATH = "/var/log/smr-manager/mountshim.log"
 

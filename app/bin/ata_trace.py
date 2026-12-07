@@ -360,7 +360,7 @@ def uninstall_service():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="记录 ATA/AHCI 链路证据以便事后诊断")
-    parser.add_argument("--var", default="/usr/local/apps/@appdata/smr-manager")
+    parser.add_argument("--var", default="/usr/local/apps/@appdata/com-dawnings-hm-smr-helper")
     parser.add_argument("--sysfs", default="/sys")
     parser.add_argument("--logdir", default="")
     parser.add_argument("--interval", type=float, default=10.0)

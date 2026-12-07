@@ -115,6 +115,32 @@ fn mapping_active(devices: &[BlockDevice], record: &Record) -> bool {
             .any(|device| device.dm_name.as_deref() == Some(record.dm.as_str()))
 }
 
+/// 设备上是否已经有别的存储在用。
+///
+/// dmzadm --start 只能作用在「裸的、带 dm-zoned 元数据」的 zoned 盘上。盘上
+/// 已经有文件系统（飞牛原生空间是 XFS）、已经挂载、或者已经被 dm/LVM 这些
+/// 上层设备持有的时候，强行启动只会得到 invalid magic 或 is in use。
+fn already_taken(device: &BlockDevice) -> Option<String> {
+    if let Some(fstype) = device.fstype.as_deref() {
+        if !fstype.is_empty() {
+            return Some(format!("已有 {} 文件系统", fstype));
+        }
+    }
+    if !device.mounts.is_empty() {
+        return Some(format!("已挂载到 {}", device.mounts.join("、")));
+    }
+    if let Some(holder) = device.holders.first() {
+        return Some(format!("已被 {} 占用", holder));
+    }
+    None
+}
+
+/// dmzadm 报错里「盘不是我们的 / 盘正忙」这两种情况。
+fn is_foreign_or_busy(message: &str) -> bool {
+    let text = message.to_lowercase();
+    text.contains("invalid magic") || text.contains("is in use")
+}
+
 /// 自动识别：登记所有未登记的 host-managed 盘并启动其映射。
 pub fn identify(env: &Env) -> Result<String, ActionError> {
     let devices = block_devices(env)?;
@@ -125,6 +151,7 @@ pub fn identify(env: &Env) -> Result<String, ActionError> {
 
     let mut added = 0usize;
     let mut skipped = 0usize;
+    let mut ignored = 0usize;
     let mut failures: Vec<String> = Vec::new();
     // 逐盘明细：验收时要能直接看到「识别出哪几块 host-managed 盘」。
     let mut details: Vec<String> = Vec::new();
@@ -135,6 +162,14 @@ pub fn identify(env: &Env) -> Result<String, ActionError> {
         } else {
             device.serial.clone()
         };
+        // 已经在提供存储的设备不应该再被 dmzadm --start：飞牛原生空间上是
+        // XFS（dmzadm 报 invalid magic），已活动映射的底层盘则是被占用的
+        // （is in use）。这两类都不是「识别失败」，跳过并说明原因。
+        if let Some(reason) = already_taken(device) {
+            ignored += 1;
+            details.push(format!("{} {} 跳过：{}", device.name, serial, reason));
+            continue;
+        }
         if config.record(&serial).is_some() {
             skipped += 1;
             details.push(format!(
@@ -169,10 +204,21 @@ pub fn identify(env: &Env) -> Result<String, ActionError> {
                 added += 1;
             }
             Err(error) => {
+                // dmzadm 明确说设备不属于 dm-zoned 或正在被占用时，这不是
+                // 故障：盘上有别的文件系统，或者映射已经由别处维护。
+                let message = error.message.clone();
+                if is_foreign_or_busy(&message) {
+                    entry
+                        .done(1, &format!("{} 跳过：{}", device.name, message))
+                        .map_err(journal_error)?;
+                    ignored += 1;
+                    details.push(format!("{} {} 跳过：{}", device.name, serial, message));
+                    continue;
+                }
                 entry
-                    .failed(1, "启动 dm-zoned 映射失败", error.message.clone())
+                    .done(1, &format!("{} 启动映射未成功：{}", device.name, message))
                     .map_err(journal_error)?;
-                failures.push(format!("{}：{}", device.name, error.message));
+                failures.push(format!("{}：{}", device.name, message));
             }
         }
     }
@@ -181,15 +227,18 @@ pub fn identify(env: &Env) -> Result<String, ActionError> {
         .save(&journal_dir)
         .map_err(|error| ActionError::internal(format!("保存识别计数失败：{error}")))?;
 
+    // 识别是扫描动作：某块盘没能起映射只是这台设备的结果，不该让整个操作
+    // 变成失败。逐条写进明细，由用户自己判断要不要处理。
+    let mut summary = format!(
+        "识别完成：新增 {} 块，已登记 {} 块，跳过 {} 块",
+        added, skipped, ignored
+    );
     if !failures.is_empty() {
-        return Err(ActionError::conflict(format!(
-            "有 {} 块硬盘识别失败：{}",
-            failures.len(),
-            failures.join("；")
-        )));
+        summary.push_str(&format!("，{} 块未能启动映射", failures.len()));
+        for failure in &failures {
+            details.push(format!("未能启动映射 {}", failure));
+        }
     }
-
-    let mut summary = format!("识别完成：新增 {} 块，已登记 {} 块", added, skipped);
     if !warnings.is_empty() {
         summary.push_str(&format!("（{}）", warnings.join("；")));
     }

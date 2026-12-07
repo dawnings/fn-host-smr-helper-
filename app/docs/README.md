@@ -40,7 +40,7 @@
 - `install_callback` 在应用文件就位**之后**执行：校验 Python ≥ 3.8 → 校验包内 `bin/smr-manager`、`bin/install-deps` 存在 → 执行 `install-deps` 自动装包 → 后端 `--check-deps` 复核 → 按配置同步 systemd 单元（不启动、不清盘）。hard 失败会让 appcenter 中止安装并回滚（实测应用目录被删除、appcenter 列表无残留）。
 - `upgrade_init` 在文件替换前执行，只写日志说明检查已交给 callback；依赖安装与复核在 `upgrade_callback`（新文件就位后）执行，逻辑与 `install_callback` 相同。
 - `uninstall_init` 在删除应用文件**之前**执行，调用后端 `--task unregister`，撤销 identify/mapping 单元、飞牛归属 drop-in 与内核侧钩子；盘上映射与文件系统保留。
-- `uninstall_callback` 在卸载后只清理 `TRIM_PKGVAR`（且仅当路径等于 `/usr/local/apps/@appdata/smr-manager`），不影响盘上数据。
+- `uninstall_callback` 在卸载后只清理 `TRIM_PKGVAR`（且仅当路径等于 `/usr/local/apps/@appdata/com-dawnings-hm-smr-helper`），不影响盘上数据。
 - `install_ui` / `uninstall_ui` 均为空操作；`main` 只负责 `start` / `stop` / `status` 界面后端（`bin/usb-gateway.py`，套接字 `$TRIM_APPDEST/usb-gateway.sock`），不注册也不清理开机服务。
 - 命令行本地升级在 appcenter-cli 下未触发 upgrade 钩子（同版本/本地包被当作已安装），升级钩子的时序以飞牛安装器实际路径为准。
 
@@ -85,8 +85,8 @@
 命令行等价操作（检查只读、校准才写）：
 
 ```bash
-python3 /usr/local/apps/@appcenter/smr-manager/bin/parser_inject.py --check-allowlist   # 只检查
-python3 /usr/local/apps/@appcenter/smr-manager/bin/parser_inject.py --patch-allowlist  # 真校准
+python3 /usr/local/apps/@appcenter/com-dawnings-hm-smr-helper/bin/parser_inject.py --check-allowlist   # 只检查
+python3 /usr/local/apps/@appcenter/com-dawnings-hm-smr-helper/bin/parser_inject.py --patch-allowlist  # 真校准
 ```
 
 飞牛升级后若硬盘页的存储空间信息消失，先看解析器是否还能加载（libppjson 的
@@ -195,7 +195,7 @@ audit: action=denied-nonadmin user=1001 role=user ...
 逃生阀：飞牛版本差异导致门户不注入身份头时，界面会完全无法保存。
 
 ```bash
-touch /usr/local/apps/@appdata/smr-manager/allow-nonadmin-write
+touch /usr/local/apps/@appdata/com-dawnings-hm-smr-helper/allow-nonadmin-write
 ```
 
 存在时非管理员写操作放行并逐条告警。确认原因后请删掉。
@@ -204,7 +204,7 @@ touch /usr/local/apps/@appdata/smr-manager/allow-nonadmin-write
 说明飞牛 Web 层不是以 root 连接网关。临时恢复：
 
 ```bash
-touch /usr/local/apps/@appdata/smr-manager/allow-nonroot
+touch /usr/local/apps/@appdata/com-dawnings-hm-smr-helper/allow-nonroot
 ```
 
 存在这个标记文件时非 root 连接会被放行，并在日志里逐条告警。确认原因后请
@@ -213,6 +213,6 @@ touch /usr/local/apps/@appdata/smr-manager/allow-nonroot
 ### 排查
 
 ```bash
-stat -c '%a %U:%G %n' /usr/local/apps/@appcenter/smr-manager/*.sock
-grep -E 'socket|audit:|denied-nonroot' /usr/local/apps/@appdata/smr-manager/server.log
+stat -c '%a %U:%G %n' /usr/local/apps/@appcenter/com-dawnings-hm-smr-helper/*.sock
+grep -E 'socket|audit:|denied-nonroot' /usr/local/apps/@appdata/com-dawnings-hm-smr-helper/server.log
 ```

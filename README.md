@@ -101,7 +101,7 @@
 
 **失败处理**：安装失败**绝不中断 FPK 安装**。`--install` 永远退出码 0；`install_callback` 里也用 `set +e` 包住，失败只往安装日志写一行说明。每个工具的尝试记录（每级步骤、退出码、输出尾部）都会返回，界面可以直接展示，并可用「一键补齐依赖」重试。上一次的结果落在 `<var>/deps-install.json`。
 
-**接口**（网关 `app/bin/usb-gateway.py`，`/app/smr-manager/api/...` 同样可用）：
+**接口**（网关 `app/bin/usb-gateway.py`，`/app/com-dawnings-hm-smr-helper/api/...` 同样可用）：
 
 - `GET /api/deps-status`：只读，返回 `{ok, tools[], missing[], installable[], degraded, compat_missing[], compat_warning, host{}, last_install}`。每个工具带 `name / label / path / version / minimum / ok / state(ok|old|missing) / reason / modes / tier(format|compat) / blocking / system / installable`。`ok` 只看 `blocking` 为真（format 档、非 system）的工具；`degraded` 表示兼容层编译工具缺失。**不调用 apt、不联网、不写文件**，SATA 后端重启期间也能用。
 - `POST /api/deps-install`：需要 `X-CSRF-Token`（和其他写接口一样从 `GET /state` 取），请求体可为空 `{}`。同步返回 `{ok, results[], counts, tools[], missing[], log[]}`；单个工具可能耗时数分钟，前端要把请求超时放宽（服务端 3600 秒）并提示「正在补齐，最长约 15 分钟」。同一时刻只允许一个任务，有磁盘任务在跑时返回 409。

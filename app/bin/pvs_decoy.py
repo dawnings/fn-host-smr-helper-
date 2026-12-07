@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_VAR = "/usr/local/apps/@appdata/smr-manager"
+DEFAULT_VAR = "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper"
 
 
 def read_text(path):

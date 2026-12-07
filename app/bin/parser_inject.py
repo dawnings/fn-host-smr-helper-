@@ -177,8 +177,17 @@ def build_parser(root):
     return True, "已在目标机编译 {}".format(target)
 
 
-BINARY = Path("/usr/local/apps/@appcenter/smr-manager/bin/smr-manager")
+BINARY = Path("/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper/bin/smr-manager")
 HASH_RE = re.compile(rb"[0-9a-f]{64}")
+
+# 老后端编译了 storage.hdl 哈希白名单（二进制里带着这些中文文案），新后端已经
+# 去掉这道门。用文案判断，比数「像哈希的字符串」可靠 —— 新二进制里还留着
+# 测试向量 d0001020...，数候选会把它当哈希替换掉，直接把二进制写坏。
+GATE_MARKERS = tuple(m.encode("utf-8") for m in ("白名单", "哈希", "不在归属"))
+
+
+def _has_allowlist_gate(blob):
+    return all(marker in blob for marker in GATE_MARKERS)
 
 
 def _test_vector(value):
@@ -207,6 +216,9 @@ def allowlist_state(binary=None):
         blob = path.read_bytes()
     except OSError:
         return None, current, None
+    if not _has_allowlist_gate(blob):
+        # 新后端没有白名单门，不存在「不匹配」这回事。
+        return True, current, None
     found = set(HASH_RE.findall(blob))
     if current.encode() in found:
         return True, current, current
@@ -217,16 +229,11 @@ def allowlist_state(binary=None):
 
 
 def patch_allowlist(binary=None):
-    """Point the backend's storage.hdl allowlist at the build installed now.
+    """把后端二进制里的 storage.hdl 白名单改写成当前安装版本的哈希。
 
-    The backend refuses to enable disk attribution unless storage.hdl matches a
-    hash compiled into the binary. That gate existed because the older
-    interposer keyed on code offsets inside storage.hdl. The current interposer
-    is offset-free, so the gate only blocks a feature that would otherwise work.
-
-    Both strings are 64 hex characters, so the constant is rewritten in place.
-    Only done when the binary carries exactly one such constant, which keeps the
-    edit from touching anything else. Returns (ok, message).
+    只有确实带白名单门（二进制里还有「白名单」「哈希」「不在归属」这些文案）
+    时才改写；新后端已经去掉这道门，直接返回「无需校准」，绝不能去替换那些
+    看起来像哈希的测试向量 —— 那会把二进制写坏，表现为接口返回畸形状态行。
     """
     path = Path(binary or BINARY)
     current = handler_sha256()
@@ -236,6 +243,8 @@ def patch_allowlist(binary=None):
         blob = path.read_bytes()
     except OSError as error:
         return False, "无法读取后端二进制：{}".format(error)
+    if not _has_allowlist_gate(blob):
+        return True, "该后端已无 storage.hdl 白名单，无需校准"
     found = set(HASH_RE.findall(blob))
     if current.encode() in found:
         return True, "归属适配表已匹配当前 storage.hdl"
@@ -444,7 +453,7 @@ def remove(root, restart):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="注入/移除飞牛存储空间盘信息解析器")
-    parser.add_argument("--root", default="/usr/local/apps/@appcenter/smr-manager",
+    parser.add_argument("--root", default="/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper",
                         help="应用安装目录（含 compat/smr-parser.so）")
     parser.add_argument("--trim-root", default="/usr/trim",
                         help="飞牛组件根目录（测试时可指向夹具）")

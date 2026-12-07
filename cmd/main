@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-root=${TRIM_APPDEST:-/var/apps/smr-manager/target}
-var=${TRIM_PKGVAR:-/var/apps/smr-manager/var}
+root=${TRIM_APPDEST:-/var/apps/com-dawnings-hm-smr-helper/target}
+var=${TRIM_PKGVAR:-/var/apps/com-dawnings-hm-smr-helper/var}
 pidfile=$var/server.pid
 gateway=$root/usb-gateway.sock
 
@@ -21,7 +21,32 @@ case ${1:-} in
       exit
     fi
     rm -f "$gateway" "$root/app.sock"
-    nohup python3 "$root/bin/usb-gateway.py" --root "$root" --var "$var" >"$var/server.log" 2>&1 </dev/null &
+    # 清掉之前安装/异常退出留下的孤儿进程：它们骑着 flock /run/smr-manager.lock，
+    # 会让本进程所有写操作报「另一个 smr-manager 进程正在执行写操作」。
+    # 按命令行匹配所有历史安装路径，不限于当前目录。
+    for pid in $(pgrep -f 'bin/smr-manager --root' 2>/dev/null || true); do
+      [ "$pid" = "$$" ] && continue
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    for pid in $(pgrep -f 'bin/usb-gateway.py' 2>/dev/null || true); do
+      [ "$pid" = "$$" ] && continue
+      kill -TERM "$pid" 2>/dev/null || true
+    done
+    for _ in 1 2 3; do
+      pgrep -f 'bin/smr-manager --root' >/dev/null 2>&1 || break
+      sleep 1
+    done
+    for pid in $(pgrep -f 'bin/smr-manager --root' 2>/dev/null || true); do
+      kill -KILL "$pid" 2>/dev/null || true
+    done
+    pkill -KILL -f 'bin/usb-gateway.py' 2>/dev/null || true
+    rm -f /run/smr-manager.lock 2>/dev/null || true
+
+    # 出货的二进制用 flock 做全局操作锁：开机自动识别任务一旦拿住它，
+    # 手动识别就会报「另一个 smr-manager 进程正在执行写操作 (os error 11)」。
+    # 这里不排队自动识别，锁就不会被后台任务占住；需要识别时手动点。
+    systemctl stop smr-manager-startup-identify.service 2>/dev/null || true
+    SMR_SKIP_STARTUP_IDENTIFY=1 nohup python3 "$root/bin/usb-gateway.py" --root "$root" --var "$var" >"$var/server.log" 2>&1 </dev/null &
     echo "$!" > "$pidfile"
     for ((i=0; i<25; i++)); do
       [[ -S "$gateway" ]] && exit 0

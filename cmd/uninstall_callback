@@ -4,7 +4,7 @@
 set -euo pipefail
 VAR="${TRIM_PKGVAR:-}"
 case "$VAR" in
-  /usr/local/apps/@appdata/smr-manager)
+  /usr/local/apps/@appdata/com-dawnings-hm-smr-helper)
     rm -rf "$VAR"
     ;;
   *)
@@ -12,4 +12,26 @@ case "$VAR" in
     echo "卸载清理跳过：TRIM_PKGVAR=${VAR:-<unset>} 不是预期的应用数据目录" >&2
     ;;
 esac
+
+# 兜底：脚本失败时单元/drop-in 可能残留。指向已删除文件的单元会让开机报错，
+# 而 trim_main 的 LD_PRELOAD drop-in 悬空会让飞牛存储服务异常。
+for unit in smr-manager-mapping.service smr-manager-identify.service \
+            smr-manager-automount.service smr-manager-alpm.service \
+            smr-manager-trace.service; do
+  systemctl stop "$unit" 2>/dev/null || true
+  systemctl disable "$unit" 2>/dev/null || true
+done
+rm -f /etc/systemd/system/smr-manager-*.service 2>/dev/null || true
+rm -rf /etc/systemd/system/multi-user.target.wants/smr-manager-* 2>/dev/null || true
+rm -f /etc/systemd/system/trim_main.service.d/70-smr-manager.conf 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
+
+# 进程都退干净后再删锁文件；还有进程在跑就留着，避免误伤。
+if ! pgrep -f "bin/smr-manager" >/dev/null 2>&1 &&
+   ! pgrep -f "usb-gateway.py" >/dev/null 2>&1; then
+  rm -f /run/smr-manager.lock 2>/dev/null || true
+else
+  echo "卸载清理：仍有本类进程在运行，已保留 /run/smr-manager.lock" >&2
+fi
+
 exit 0

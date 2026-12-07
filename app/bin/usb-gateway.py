@@ -114,32 +114,43 @@ import deps
 from parser_inject import patch_allowlist
 
 
+# fnOS 把 /app/<包名> 原样带到 socket 上，而预编译后端只认编译期写死的
+# /app/smr-manager。前缀统一在这里剥掉，包名怎么改都不用动二进制。
+def strip_gateway_prefix(path, appname):
+    segments = [part for part in path.split("/") if part]
+    if len(segments) >= 2 and segments[0] == "app":
+        segments = segments[2:]
+    elif segments and segments[0] == appname:
+        segments = segments[1:]
+    return "/" + "/".join(segments) if segments else "/"
+
+
 HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "proxy-connection",
 }
-ZONED_ROUTES = {"/api/zoned-status", "/app/smr-manager/api/zoned-status"}
-REGISTRY_ROUTES = {"/api/native-registry", "/app/smr-manager/api/native-registry"}
-ASSOCIATION_ROUTES = {"/api/association-enable", "/app/smr-manager/api/association-enable"}
-PORT_ROUTES = {"/api/port-identify", "/app/smr-manager/api/port-identify"}
-USB_ROUTES = {"/api/usb-scan", "/app/smr-manager/api/usb-scan"}
-RELEASE_ROUTES = {"/api/release-empty-vg", "/app/smr-manager/api/release-empty-vg"}
-INITIALIZE_ROUTES = {"/api/initialize-selected", "/app/smr-manager/api/initialize-selected"}
-REPAIR_ROUTES = {"/api/repair-mapping", "/app/smr-manager/api/repair-mapping"}
-LINK_ROUTES = {"/api/link-policy", "/app/smr-manager/api/link-policy"}
-FORMAT_ROUTES = {"/api/format-options", "/app/smr-manager/api/format-options"}
-FORMAT_MOUNT_ROUTES = {"/api/format-mount", "/app/smr-manager/api/format-mount"}
-AUTOMOUNT_ROUTES = {"/api/automount-status", "/app/smr-manager/api/automount-status"}
-RECONCILE_STATUS_ROUTES = {"/api/reconcile-status", "/app/smr-manager/api/reconcile-status"}
+ZONED_ROUTES = {"/api/zoned-status", "/app/com-dawnings-hm-smr-helper/api/zoned-status"}
+REGISTRY_ROUTES = {"/api/native-registry", "/app/com-dawnings-hm-smr-helper/api/native-registry"}
+ASSOCIATION_ROUTES = {"/api/association-enable", "/app/com-dawnings-hm-smr-helper/api/association-enable"}
+PORT_ROUTES = {"/api/port-identify", "/app/com-dawnings-hm-smr-helper/api/port-identify"}
+USB_ROUTES = {"/api/usb-scan", "/app/com-dawnings-hm-smr-helper/api/usb-scan"}
+RELEASE_ROUTES = {"/api/release-empty-vg", "/app/com-dawnings-hm-smr-helper/api/release-empty-vg"}
+INITIALIZE_ROUTES = {"/api/initialize-selected", "/app/com-dawnings-hm-smr-helper/api/initialize-selected"}
+REPAIR_ROUTES = {"/api/repair-mapping", "/app/com-dawnings-hm-smr-helper/api/repair-mapping"}
+LINK_ROUTES = {"/api/link-policy", "/app/com-dawnings-hm-smr-helper/api/link-policy"}
+FORMAT_ROUTES = {"/api/format-options", "/app/com-dawnings-hm-smr-helper/api/format-options"}
+FORMAT_MOUNT_ROUTES = {"/api/format-mount", "/app/com-dawnings-hm-smr-helper/api/format-mount"}
+AUTOMOUNT_ROUTES = {"/api/automount-status", "/app/com-dawnings-hm-smr-helper/api/automount-status"}
+RECONCILE_STATUS_ROUTES = {"/api/reconcile-status", "/app/com-dawnings-hm-smr-helper/api/reconcile-status"}
 # 重装系统后有哪些盘可以「恢复为飞牛空间」——只读查询，不建映射不挂载。
 ADOPT_CANDIDATES_ROUTES = {"/api/adopt-candidates",
-                           "/app/smr-manager/api/adopt-candidates"}
+                           "/app/com-dawnings-hm-smr-helper/api/adopt-candidates"}
 # 手动校准后端二进制里的 storage.hdl 适配表（设置页按钮）。
 PATCH_ALLOWLIST_ROUTES = {"/api/patch-allowlist",
-                          "/app/smr-manager/api/patch-allowlist"}
-RECONCILE_APPLY_ROUTES = {"/api/reconcile-apply", "/app/smr-manager/api/reconcile-apply"}
-DEPS_STATUS_ROUTES = {"/api/deps-status", "/app/smr-manager/api/deps-status"}
-DEPS_INSTALL_ROUTES = {"/api/deps-install", "/app/smr-manager/api/deps-install"}
+                          "/app/com-dawnings-hm-smr-helper/api/patch-allowlist"}
+RECONCILE_APPLY_ROUTES = {"/api/reconcile-apply", "/app/com-dawnings-hm-smr-helper/api/reconcile-apply"}
+DEPS_STATUS_ROUTES = {"/api/deps-status", "/app/com-dawnings-hm-smr-helper/api/deps-status"}
+DEPS_INSTALL_ROUTES = {"/api/deps-install", "/app/com-dawnings-hm-smr-helper/api/deps-install"}
 
 # Only one dependency install at a time.  A source build can take ten minutes,
 # and two concurrent apt runs would fight over dpkg's lock.
@@ -305,6 +316,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403, "Only administrators may change anything")
             return
         path = urlsplit(self.path).path
+        raw = self.path
+        path = strip_gateway_prefix(path, self.server.root.name)
+        query = urlsplit(raw).query
+        self.path = path + ("?" + query if query else "")
         if path in ASSOCIATION_ROUTES:
             self.enable_association(path)
             return
@@ -1244,7 +1259,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if self.command == "POST" and urlsplit(self.path).path in {
-                "/api/action", "/app/smr-manager/api/action"}:
+                "/api/action", "/app/com-dawnings-hm-smr-helper/api/action"}:
             try:
                 action = json.loads(body)
             except (ValueError, UnicodeError):

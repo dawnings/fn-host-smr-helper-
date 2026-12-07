@@ -60,7 +60,7 @@ UNIT_NAME = "smr-manager-automount"
 # 开机兜底单元：automount 跑完、飞牛起来之后再检查一次重复挂载。
 DEDUPE_UNIT = Path("/etc/systemd/system/smr-manager-dedupe.service")
 DEDUPE_NAME = "smr-manager-dedupe"
-DEFAULT_VAR = Path("/usr/local/apps/@appdata/smr-manager")
+DEFAULT_VAR = Path("/usr/local/apps/@appdata/com-dawnings-hm-smr-helper")
 # Same lock force_initialize.py takes around format/mount, so an automatic
 # mount cannot race a manual one.
 LOCK_PATH = "/run/smr-manager.lock"

@@ -23,8 +23,8 @@ EXPECTED_BY_ID = "/dev/disk/by-id/ata-HGST_HSH721414ALE6M0_VEGBH9EY"
 # Never hardcode /dev/sdX: the letters move on every boot.  Everything below
 # goes through the by-id link, which is also what the app stores.
 DEVICE = os.path.basename(os.path.realpath(EXPECTED_BY_ID))
-VAR = "/usr/local/apps/@appdata/smr-manager"
-ROOT = "/usr/local/apps/@appcenter/smr-manager"
+VAR = "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper"
+ROOT = "/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper"
 STAMP = time.strftime("%Y%m%d-%H%M%S")
 SAVE_DIR = "/tmp/smr-pre-fnos"
 

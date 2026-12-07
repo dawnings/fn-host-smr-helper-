@@ -19,8 +19,8 @@ import subprocess
 import sys
 import time
 
-VAR = "/usr/local/apps/@appdata/smr-manager"
-ROOT = "/usr/local/apps/@appcenter/smr-manager"
+VAR = "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper"
+ROOT = "/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper"
 SNAP_DIRS = ["/var/lib/smr-manager/fnos-test", "/tmp/smr-pre-fnos"]
 
 sys.path.insert(0, os.path.join(ROOT, "bin"))

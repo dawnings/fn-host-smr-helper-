@@ -105,7 +105,7 @@ static const char *registered_disk(const char *p, char *verified_serial) {
  const char *ordinary = NULL;
  char serial[65], dmName[128], vg[128], uuid[64], id[256], line[1024], conf[512];
  const char *var = getenv("SMR_VAR");
- if (!var) var = "/var/apps/smr-manager/var";
+ if (!var) var = "/var/apps/com-dawnings-hm-smr-helper/var";
  snprintf(conf, sizeof(conf), "%s/association.enabled", var);
  if (access(conf, F_OK)) return (char *)ordinary;
  snprintf(conf, sizeof(conf), "%s/native.conf", var);
@@ -440,8 +440,8 @@ static const char *var_dir(void) {
  if (env && *env) return env;
  if (chosen[0]) return chosen;
  const char *candidates[] = {
-  "/usr/local/apps/@appdata/smr-manager",
-  "/var/apps/smr-manager/var",
+  "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper",
+  "/var/apps/com-dawnings-hm-smr-helper/var",
   NULL,
  };
  for (int i = 0; candidates[i]; ++i)
@@ -449,7 +449,7 @@ static const char *var_dir(void) {
    snprintf(chosen, sizeof(chosen), "%s", candidates[i]);
    return chosen;
   }
- return "/usr/local/apps/@appdata/smr-manager";
+ return "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper";
 }
 
 /* True when volumes.json holds a record whose dm name is exactly this uuid. */

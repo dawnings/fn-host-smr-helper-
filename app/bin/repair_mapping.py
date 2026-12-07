@@ -29,8 +29,8 @@ import subprocess
 import sys
 import time
 
-DEFAULT_ROOT = "/usr/local/apps/@appcenter/smr-manager"
-DEFAULT_VAR = "/usr/local/apps/@appdata/smr-manager"
+DEFAULT_ROOT = "/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper"
+DEFAULT_VAR = "/usr/local/apps/@appdata/com-dawnings-hm-smr-helper"
 DEFAULT_SERVICE = "trim_file_monitor.service"
 LOCK_PATH = "/run/smr-manager.lock"
 DEFAULT_MOUNT_OPTIONS = ("rw,relatime,discard=async,trimacl,space_cache=v2,"
