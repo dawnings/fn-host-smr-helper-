@@ -564,6 +564,8 @@ F2FS_FEATURES = "extra_attr,project_quota"
 
 # 模式到内核文件系统的映射。需要显式 -t 的地方用它，避免把模式名当成 fstype。
 FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs", FNOS_BTRFS: "btrfs"}
+# 反查表：重装系统后凭盘上的文件系统类型判断它原来是哪种飞牛空间。
+FNOS_BY_FSTYPE = {fstype: mode for mode, fstype in FNOS_FSTYPES.items()}
 
 FNOS_MOUNT_OPTIONS = {
     FNOS_XFS: "prjquota,max_open_zones=128",
@@ -1654,6 +1656,127 @@ def adopt_external(var, serial):
                 "mode": mode,
                 "message": "已登记 {}（{}，挂在 {}）。".format(
                     serial, mode, usable[0])}
+
+
+def adopt_fnos_space(var, serial, mode=""):
+    """把盘上已经存在的文件系统重新登记成飞牛空间。
+
+    用途是重装系统之后恢复：dm-linear 是 1:1 直通映射，所以文件系统其实就
+    在裸盘的偏移 0 上，blkid 直接读盘就能认出类型和 UUID。重装后 volumes.json
+    和飞牛的 mount 表都没了，但盘上的数据完好，这个函数把中间那层映射和登记
+    重新建起来。
+
+    **不格式化、不写盘上任何数据。** 只做三件事：建 dm 映射、插 mount 行、挂载。
+    所以它不会毁掉任何东西；映射或挂载失败会回滚，盘回到原样。
+
+    注意：新的 /vol 编号可能和重装前不一样（mount 表是空的，从空位重新分配）。
+    飞牛的共享、用户是系统盘上的数据，重装后本来就要重建，盘上的 ACL 数据
+    （user.smr_trim_acl）不受影响。
+    """
+    if not isinstance(serial, str) or not serial:
+        raise ValueError("请选择要恢复的硬盘。")
+
+    by_id = _by_id_for_serial(serial)
+    if not by_id:
+        raise ValueError("找不到序列号为 {} 的硬盘。".format(serial))
+    if isinstance(volumes(var).get(serial), dict):
+        raise ValueError("这块盘已经有登记了，不需要恢复。如果空间挂不上，"
+                         "请用「恢复映射」。")
+    if not trim_db_available():
+        raise ValueError("读不到飞牛的存储空间表（trim 库），无法登记。")
+
+    fstype = (run(["blkid", "-s", "TYPE", "-o", "value", by_id],
+                  check=False).stdout or "").strip()
+    if fstype in ("LVM2_member", "linux_raid_member"):
+        raise ValueError("{} 上是 {}，这是飞牛自己建的存储空间（带 LVM/RAID），"
+                         "请用飞牛的「存储空间管理」恢复，不要用本功能。"
+                         .format(serial, fstype))
+    detected = FNOS_BY_FSTYPE.get(fstype)
+    if not detected:
+        raise ValueError("{} 上的文件系统是 {!r}，认不出是哪种飞牛空间"
+                         "（支持 xfs / f2fs / btrfs）。".format(
+                             serial, fstype or "未知"))
+    if mode and normalize_mode(mode) != detected:
+        raise ValueError("这块盘上实际是 {}，和指定的 {} 不符，已拒绝。"
+                         .format(detected, mode))
+    mode = detected
+
+    fs_uuid = (run(["blkid", "-s", "UUID", "-o", "value", by_id],
+                   check=False).stdout or "").strip()
+    probe = run(["blockdev", "--getsz", by_id], check=False)
+    try:
+        sectors = int((probe.stdout or "").strip())
+    except ValueError:
+        sectors = 0
+    if sectors <= 0:
+        raise RuntimeError("读不到磁盘扇区数，无法建立映射。")
+
+    with open(LOCK_PATH, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # 这块盘上如果已经有本应用的映射，说明是在恢复一个「映射还在」的场景，
+        # 那就该走「恢复映射」而不是这里。
+        for name in _fnos_stale_mappings(_disk_id(by_id)):
+            raise ValueError("{} 上已经有映射 {} 了，请用「恢复映射」。"
+                             .format(serial, name))
+
+        rows = _mount_rows()
+        vol_id = _next_vol_id(rows)
+        dm = _dm_name()
+        mapper = str(MAPPER_DIR / dm)
+        mountpoint = "{}{}".format(VOL_PREFIX, vol_id)
+        created = {"dm": False, "mounted": False, "row": False}
+
+        def rollback():
+            problems = []
+            if created["row"]:
+                try:
+                    _psql("delete from mount where id = {} and uuid = '{}'"
+                          .format(int(vol_id), dm))
+                except Exception as error:
+                    problems.append(str(error))
+            if created["mounted"]:
+                run(["umount", "--lazy", "--", mountpoint], check=False)
+            if created["dm"]:
+                run(["dmsetup", "remove", dm], check=False)
+            try:
+                os.rmdir(mountpoint)
+            except OSError:
+                pass
+            return problems
+
+        try:
+            run(["dmsetup", "create", dm, "--table",
+                 "0 {} linear {} 0".format(sectors, _disk_id(by_id))])
+            created["dm"] = True
+            run(["udevadm", "settle", "--timeout=10"], check=False)
+            if not os.path.exists(mapper):
+                raise RuntimeError("映射已建立，但 {} 不存在。".format(mapper))
+            Path(mountpoint).mkdir(mode=0o755, parents=True, exist_ok=True)
+            run(["mount", "-t", FNOS_FSTYPES[mode], "-o",
+                 FNOS_MOUNT_OPTIONS[mode], mapper, mountpoint])
+            created["mounted"] = True
+            if not _is_mounted(mountpoint):
+                raise RuntimeError("挂载命令已返回，但 {} 不在挂载表里。".format(
+                    mountpoint))
+            _insert_mount_row(vol_id, dm, "SMR-{}".format(serial))
+            created["row"] = True
+        except Exception:
+            rollback()
+            raise
+
+        try:
+            _save_volume_entry(var, serial, {
+                "mode": mode, "dm": dm, "mount_id": vol_id,
+                "mountpoint": mountpoint, "uuid": fs_uuid,
+                "disk": by_id, "sectors": sectors, "zoned": ""})
+        except Exception:
+            rollback()
+            raise
+
+        return {"serial": serial, "mode": mode, "dm": dm,
+                "mount_id": vol_id, "mountpoint": mountpoint,
+                "message": "已把 {} 恢复成飞牛空间 {}（{}）。盘上数据未改动。"
+                           .format(serial, mountpoint, mode)}
 
 
 def _mount_name(model, serial, requested=None):

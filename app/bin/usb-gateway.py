@@ -27,6 +27,7 @@ from force_initialize import (initialize as force_initialize,
                               format_options as format_options,
                               mount_external as format_mount,
                               adopt_external,
+                              adopt_fnos_space,
                               release_fnos_xfs as release_fnos_volume,
                               remount_volume,
                               MODE_INFO as FORMAT_MODE_INFO)
@@ -532,6 +533,12 @@ class Handler(BaseHTTPRequestHandler):
                     # 把外置卷挂到用户指定的目录名（/vol00/<name>）。
                     data = remount_volume(self.server.var, payload.get("serial"),
                                           payload.get("mount_name"))
+                elif action == "adopt-space":
+                    # 重装系统后恢复：盘上的文件系统还在，把它重新登记成飞牛
+                    # 空间（建映射、插 mount 行、挂载）。不格式化、不写盘上数据。
+                    data = adopt_fnos_space(self.server.var,
+                                            payload.get("serial"),
+                                            payload.get("mode"))
                 elif action == "release":
                     # 拆回裸盘：删除本应用自己登记的 mount 行、lazy umount、
                     # 移除 dm 映射，再从 volumes.json 里删掉这块盘的记录。
