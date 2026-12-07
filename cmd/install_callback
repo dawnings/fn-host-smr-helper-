@@ -63,6 +63,13 @@ if echo "$OUT" | grep -q '^\[compat\]'; then
   } >>"$LOG"
 fi
 
+# 只提示不修改：适配表是否与当前 storage.hdl 匹配。校准会改写本应用自己的
+# 二进制，那件事留给用户在设置页点「校准适配表」（或在归属开关上触发），
+# 安装/升级不替用户做这个决定。
+set +e
+CHECK_OUT=$(python3 "$ROOT/bin/parser_inject.py" --check-allowlist 2>&1)
+[ -n "$CHECK_OUT" ] && echo "$CHECK_OUT" >>"$LOG"
+set -e
 # 恢复上一次卸载/升级前留存的配置（install-local 会先卸载）。
 # 顺序很重要：必须**先**恢复配置，**再**同步服务。reconcile-services 是依据
 # config.json 里的服务开关来决定创建还是移除单元的；如果先同步、后恢复，

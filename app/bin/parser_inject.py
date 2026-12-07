@@ -192,6 +192,30 @@ def _test_vector(value):
     return bool(text) and all(ch in "0123456789" for ch in text)
 
 
+def allowlist_state(binary=None):
+    """比对二进制里的适配表与当前 storage.hdl，只读、不写任何文件。
+
+    返回 (matches, current, recorded)：current 是当前 storage.hdl 的哈希，
+    recorded 是编译进二进制里的那个。任何一步读不到都返回 (None, ..., ...)，
+    调用方据此决定是「无法判断」还是「确实不匹配」。
+    """
+    current = handler_sha256()
+    if current is None:
+        return None, None, None
+    path = Path(binary or BINARY)
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return None, current, None
+    found = set(HASH_RE.findall(blob))
+    if current.encode() in found:
+        return True, current, current
+    candidates = [h for h in found if not _test_vector(h)]
+    if len(candidates) != 1:
+        return None, current, None
+    return False, current, candidates[0].decode()
+
+
 def patch_allowlist(binary=None):
     """Point the backend's storage.hdl allowlist at the build installed now.
 
@@ -432,6 +456,8 @@ def main(argv=None):
     group.add_argument("--apply", action="store_true", help="写入 drop-in")
     parser.add_argument("--build-only", action="store_true",
                         help="只在目标机编译解析器，不改动 systemd")
+    parser.add_argument("--check-allowlist", action="store_true",
+                        help="只比对适配表与当前 storage.hdl，不写任何文件")
     parser.add_argument("--patch-allowlist", action="store_true",
                         help="把后端二进制的 storage.hdl 适配表校准为当前哈希")
     parser.add_argument("--binary", default="", help="后端二进制路径（测试用）")
@@ -449,6 +475,19 @@ def main(argv=None):
     DROPIN = Path(options.dropin_dir) / "70-smr-manager.conf"
     SERVICE = options.service
 
+    if options.check_allowlist:
+        matches, current, recorded = allowlist_state(options.binary or None)
+        if matches is True:
+            print("归属适配表与当前 storage.hdl 一致。")
+        elif matches is False:
+            print("注意：storage.hdl 已变化（当前 {}…，适配表 {}…）。"
+                  "硬盘归属功能需要到设置页「飞牛硬盘归属」点「校准适配表」才会"
+                  "恢复；安装/升级不会自动改写本应用的二进制。"
+                  .format(current[:8], recorded[:8]))
+        else:
+            print("无法判断归属适配表是否匹配（读不到 storage.hdl 或二进制里的哈希），"
+                  "不影响安装。")
+        return 0
     if options.patch_allowlist:
         ok, message = patch_allowlist(options.binary or None)
         print(message, file=sys.stdout if ok else sys.stderr)

@@ -49,6 +49,13 @@ if echo "$OUT" | grep -q '^\[compat\]'; then
   } >>"$LOG"
 fi
 
+# 只提示不修改：适配表是否与当前 storage.hdl 匹配。校准会改写本应用自己的
+# 二进制，那件事留给用户在设置页点「校准适配表」（或在归属开关上触发），
+# 安装/升级不替用户做这个决定。
+set +e
+CHECK_OUT=$(python3 "$ROOT/bin/parser_inject.py" --check-allowlist 2>&1)
+[ -n "$CHECK_OUT" ] && echo "$CHECK_OUT" >>"$LOG"
+set -e
 # 安装/升级后按配置同步 service：重建或移除单元，不启动、不清盘。
 set +e
 REC=$("$BIN" --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" --task reconcile-services 2>&1)

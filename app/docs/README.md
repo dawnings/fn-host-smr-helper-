@@ -74,10 +74,19 @@
 - 设置页「飞牛硬盘归属」那一行的**校准适配表**按钮；
 - 打开归属开关时自动先校准一次（开关本身就是「我要用这个功能」的明确意图）。
 
-命令行等价操作：
+安装/升级时不改写二进制，只做一次**只读检查**并写进安装日志：
+
+```
+注意：storage.hdl 已变化（当前 xxxxxxxx…，适配表 yyyyyyyy…）。硬盘归属功能
+需要到设置页「飞牛硬盘归属」点「校准适配表」才会恢复；安装/升级不会自动改写
+本应用的二进制。
+```
+
+命令行等价操作（检查只读、校准才写）：
 
 ```bash
-python3 /usr/local/apps/@appcenter/smr-manager/bin/parser_inject.py --patch-allowlist
+python3 /usr/local/apps/@appcenter/smr-manager/bin/parser_inject.py --check-allowlist   # 只检查
+python3 /usr/local/apps/@appcenter/smr-manager/bin/parser_inject.py --patch-allowlist  # 真校准
 ```
 
 飞牛升级后若硬盘页的存储空间信息消失，先看解析器是否还能加载（libppjson 的

@@ -40,6 +40,19 @@ check("upgrade_callback 不再调用 patch-allowlist", "patch-allowlist" not in 
 check("install_callback 不再调用 parser_inject", "parser_inject.py --patch" not in install)
 check("upgrade_callback 不再调用 parser_inject", "parser_inject.py --patch" not in upgrade)
 
+check("install_callback 只做只读检查", "--check-allowlist" in install)
+check("upgrade_callback 只做只读检查", "--check-allowlist" in upgrade)
+
+pi = read("app/bin/parser_inject.py")
+check("有只读比对函数", "def allowlist_state" in pi)
+check("CLI 有 --check-allowlist", "--check-allowlist" in pi)
+# 只读：allowlist_state 函数体内不能出现写文件调用
+ls_body = pi[pi.index("def allowlist_state"):pi.index("def patch_allowlist")]
+check("allowlist_state 不写文件", "write_bytes" not in ls_body and "os.replace" not in ls_body)
+check("allowlist_state 不 chmod", "chmod" not in ls_body)
+
+check("安装日志会提示哈希变化", "storage.hdl 已变化" in pi)
+check("提示里指出了校准入口", "校准适配表" in pi)
 print()
 print("== 网关提供手动校准入口 ==")
 check("有路由常量", "PATCH_ALLOWLIST_ROUTES" in gw)
