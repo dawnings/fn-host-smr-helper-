@@ -53,7 +53,12 @@ check("force_initialize 与 automount 的挂载选项相同",
 
 for mode in fi.FNOS_MODES:
     opts = fi.FNOS_MOUNT_OPTIONS.get(mode, "")
-    check(mode + " 的挂载选项带 prjquota", "prjquota" in opts, opts)
+    if fi.FNOS_FSTYPES.get(mode) == "btrfs":
+        # btrfs 的配额走 qgroups，挂 prjquota 没有意义；它需要的是 trimacl。
+        check(mode + " 的挂载选项带 trimacl", "trimacl" in opts, opts)
+        check(mode + " 的挂载选项不带 prjquota", "prjquota" not in opts, opts)
+    else:
+        check(mode + " 的挂载选项带 prjquota", "prjquota" in opts, opts)
 
 check("XFS 挂载选项不带 noquota",
       "noquota" not in fi.FNOS_MOUNT_OPTIONS[fi.FNOS_XFS],

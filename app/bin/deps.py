@@ -115,7 +115,7 @@ DEFAULT_SPECS = (
         "label": "btrfs-progs (mkfs.btrfs)",
         "flags": ("--version", "-V"),
         "minimum": (5, 12, 0),
-        "modes": ("btrfs-zoned",),
+        "modes": ("btrfs-zoned", "fnos-btrfs"),
         "packages": ("btrfs-progs",),
         "tiers": ("bookworm-backports",),
         "source": None,

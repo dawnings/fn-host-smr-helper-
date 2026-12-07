@@ -52,7 +52,7 @@ def fnos_xfs_records(var):
     for serial, record in data.items():
         if not isinstance(record, dict):
             continue
-        if record.get("mode") not in ("fnos-xfs", "fnos-f2fs"):
+        if record.get("mode") not in ("fnos-xfs", "fnos-f2fs", "fnos-btrfs"):
             continue
         dm = str(record.get("dm") or "")
         if not dm:

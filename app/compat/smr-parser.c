@@ -373,7 +373,17 @@ static void populate_usage(void *doc, void *root) {
   if (!device) continue;
   const char *mapper = source + 12;
   const char *disk = linear_member(device + 1, mapper, serial);
-  if (!disk && owned_fs) disk = owned_linear_member(mapper, serial);
+  /* 兜底不能只看 owned_fs。
+   *
+   * fnos-btrfs（dm-linear + btrfs 区带）的文件系统也是 btrfs，于是上面会走
+   * native_fs 分支、用 linear_member() 去查 LVM——而它没有 LVM 元数据，必然
+   * 返回 NULL。原来这里用 owned_fs 挡住兜底，结果 fnos-btrfs 空间的成员盘
+   * 填不出来，飞牛硬盘页显示「未使用」。
+   *
+   * owned_linear_member() 本身有严格校验（dm 只能有一个 slave，且 slave 必须
+   * 是裸盘而不是另一层 dm/md），所以对真正的 LVM 空间不会误判，可以无条件兜底。
+   */
+  if (!disk) disk = owned_linear_member(mapper, serial);
   if (!disk) continue;
 
   for (size_t i = 0; i < api.size(disks); ++i) {

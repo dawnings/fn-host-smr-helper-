@@ -43,7 +43,8 @@ BARE_MODES = {"xfs": "xfs-zoned", "btrfs": "btrfs-zoned", "zonefs": "zonefs",
 BARE_SET = set(BARE_MODES.values())
 FNOS_XFS = "fnos-xfs"
 FNOS_F2FS = "fnos-f2fs"
-FNOS_MODES = (FNOS_XFS, FNOS_F2FS)
+FNOS_BTRFS = "fnos-btrfs"
+FNOS_MODES = (FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
 KNOWN_MODES = BARE_SET | {"native", "external"} | set(FNOS_MODES)
 SMR_MARK = "SMR-"
 

@@ -175,12 +175,13 @@
     <h3>先看概览，再操作</h3>
     <p>概览只列需要处理的事项。硬盘页一行对应一块盘，主按钮始终是当前最合适的下一步；技术参数和危险操作收在行内展开区。</p>
 
-    <h3>七种存储格式，分两类</h3>
+    <h3>八种存储格式，分两类</h3>
     <p>格式化弹窗分两个页签，因为它们决定的是「这块盘归谁管」，比文件系统本身更重要。</p>
     <p><b>飞牛空间</b>（显示为 /vol&lt;N&gt;，出现在飞牛「存储空间管理」里，能被飞牛 App、共享、权限那套识别）：<br>
     ・<b>飞牛空间（BTRFS）</b> dm-zoned + LVM + Btrfs。兼容性最好，但写入要穿过 dm-zoned 的区带映射，随机区回收会写放大，大文件复制可能慢到不可用。<b>只建议给已有旧卷用。</b><br>
     ・<b>飞牛空间（XFS）</b> dm-linear + XFS。顺序写 234 MiB/s、写放大 1.00×、删除 100% 回收。<b>新盘首选。</b><br>
-    ・<b>飞牛空间（F2FS）</b> dm-linear + F2FS（LFS 模式）。小文件快 3.5 倍，代价是预占约 1.3% 容量做 GC。</p>
+    ・<b>飞牛空间（F2FS）</b> dm-linear + F2FS（LFS 模式）。小文件快 3.5 倍，代价是预占约 1.3% 容量做 GC。<br>
+    ・<b>飞牛空间（BTRFS 区带）</b> dm-linear + btrfs 直接建在区带上。btrfs 是飞牛的原生文件系统，<b>权限和配额都走内核原生路径，是唯一能建团队空间、设容量限额的 SMR 空间</b>；代价是区带 btrfs 有删除回收问题（填充到约 65% 后再删会 ENOSPC 死锁），只适合只写不删的归档。</p>
     <p><b>外置存储</b>（挂到 /vol00/&lt;名字&gt;，由本应用管理，飞牛生态看不到）：<br>
     ・<b>XFS（zoned）</b> 性能与飞牛空间（XFS）完全相同，少一层 dm-linear 和飞牛登记，出问题排查面更小。<br>
     ・<b>F2FS（zoned）</b> 同上，对应飞牛空间（F2FS）的性能。<br>
@@ -203,26 +204,35 @@
     </table>
     <p class="hint">单位 MiB/s。「飞牛空间」用 dm-linear，实测零开销，性能与同文件系统的外置形态一致。</p>
 
-    <h3>权限（ACL）与配额：各格式能用到什么程度</h3>
-    <p>飞牛给每个用户目录（/vol&lt;N&gt;/1000）和团队目录（/vol&lt;N&gt;/@team）写权限数据，靠两样东西：<b>trimacl 扩展属性</b>（权限位）和 <b>project ID</b>（配额记账）。这两样在不同文件系统上支持程度不一样，选之前必须知道：</p>
+    <h3>权限与配额：XFS / F2FS 的两条硬限制</h3>
+    <p>飞牛给每个用户目录（/vol&lt;N&gt;/1000）和团队目录（/vol&lt;N&gt;/@team）写两类数据：<b>trimacl 扩展属性</b>（权限位）和 <b>project ID / 限额</b>（容量配额）。第二类只对 btrfs 和 ext4 有实现 —— 这就是 XFS 和 F2FS 空间的两个硬限制的来源。</p>
+
+    <p><b>限制一：建不了团队空间。</b>飞牛创建团队空间时会调用限额函数给团队目录设配额，而这个函数只认 btrfs（qgroups）和 ext4（prjquota）。在 XFS / F2FS 空间上这一步直接失败，表现为<b>团队空间创建不成功</b>（已实测）。普通用户目录和共享不受影响，权限位也正常，能正常读写删文件。</p>
+
+    <p><b>限制二：配额（容量限额）不可用。</b>同理，给用户设容量上限也用不了。两个格式失败的方式不一样：</p>
     <table class="help-table">
-      <tr><th>格式</th><th>trimacl 权限</th><th>project ID 配额</th><th>说明</th></tr>
-      <tr><td>飞牛空间（BTRFS）</td><td>✔ 内核原生</td><td>✔ qgroups</td><td>飞牛本来就是给 btrfs 和 ext4 做的，这条完全原生，最稳</td></tr>
-      <tr><td>飞牛空间（XFS）</td><td>✔ 经兼容层映射</td><td>⚠ 能设 ID，<b>限额不生效</b></td><td>区带盘被内核当作 realtime device，XFS 拒绝在 RT 上启用配额；内核日志会写 Cannot turn on quotas for realtime filesystem</td></tr>
-      <tr><td>飞牛空间（F2FS）</td><td>✔ 经兼容层映射</td><td>⚠ 文件系统支持，飞牛不认</td><td>本应用会自动带 -O extra_attr,project_quota 并挂 prjquota，内核侧 projquota / quota_ino 都已启用；但飞牛的配额功能是<b>按文件系统类型分支</b>的（btrfs 用 qgroups、ext4 用 prjquota），它没有 XFS / F2FS 的代码路径，所以界面上仍显示不可用</td></tr>
-      <tr><td>外置（XFS / F2FS / Btrfs / zonefs）</td><td>—</td><td>—</td><td>挂在 /vol00，不进飞牛「存储空间管理」，不参与它的权限体系</td></tr>
+      <tr><th>格式</th><th>trimacl 权限</th><th>配额 / 限额</th><th>失败点</th></tr>
+      <tr><td>飞牛空间（BTRFS）</td><td>✔ 内核原生</td><td>✔ qgroups</td><td>无 —— 飞牛本来就是给 btrfs 和 ext4 做的</td></tr>
+      <tr><td>飞牛空间（BTRFS 区带）</td><td>✔ 内核原生</td><td>✔ qgroups</td><td>配额本身可用；但 btrfs 区带模式有删除回收问题，见上文</td></tr>
+      <tr><td>飞牛空间（XFS）</td><td>✔ 经兼容层映射</td><td>✗ 不可用</td><td>内核层面就拒绝：区带盘被当作 realtime device，日志写 <span class="mono">Cannot turn on quotas for realtime filesystem</span>；飞牛层也没有 XFS 路径</td></tr>
+      <tr><td>飞牛空间（F2FS）</td><td>✔ 经兼容层映射</td><td>✗ 不可用</td><td>文件系统层已开 project_quota（内核特性里有 projquota、quota_ino），但飞牛层没有 F2FS 路径</td></tr>
+      <tr><td>外置（XFS / F2FS / Btrfs / zonefs）</td><td>—</td><td>—</td><td>挂在 /vol00，不进飞牛「存储空间管理」，不参与权限与配额体系</td></tr>
     </table>
-    <p><b>f2fs 的坑</b>：如果文件系统不是用本应用建的（比如手动 mkfs.f2fs 没带 <span class="mono">-O extra_attr,project_quota</span>），飞牛设 project ID 会直接失败，日志里是 <span class="mono">chattr: Operation not supported while setting project</span>，后果是<b>用户目录建不出来、团队目录建不出来、应用用不了目录</b>。这个特性只能在 mkfs 时决定，事后补不了，卷建错了只能重新格式化。</p>
-    <p><b>XFS 的坑</b>：区带模式的 XFS 不支持配额记账（内核硬限制，不是我们能绕过的，日志写 <span class="mono">Cannot turn on quotas for realtime filesystem</span>）。权限位和 project ID 都能写，飞牛建目录也正常，但设的容量限额不会真正生效。</p>
-    <p><b>配额（容量限额）在两种 SMR 空间上目前都用不了</b>，原因不在这个应用：飞牛的配额实现只覆盖它自己的两种文件系统 —— btrfs 走 qgroups、ext4 走 prjquota，没有 XFS / F2FS 的代码路径。f2fs 这边我们已经在文件系统层把 project_quota 打开（内核 <span class="mono">/sys/fs/f2fs/&lt;dev&gt;/features</span> 里能看到 projquota、quota_ino），但飞牛界面仍然判定为不可用。所以：<b>要按用户限容量，只能用飞牛空间（BTRFS）</b>。</p>
+
+    <p><b>所以要团队空间或容量限额，只能用飞牛空间（BTRFS）。</b>代价是性能：原生 BTRFS 走 dm-zoned，写入要穿区带映射、随机区回收会写放大；区带 BTRFS 虽然不穿 dm-zoned，但有「填充到约 65% 后再删会 ENOSPC 死锁」的问题，只适合只写不删的归档。</p>
+
+    <p><b>只用 XFS / F2FS 也完全可以</b>，只要你不需要团队空间和容量限额：单用户或少数几个用户共用、靠共享权限控制访问，权限位正常、读写删除都正常，性能还更好。</p>
+
+    <p class="hint">f2fs 还有一个前提：文件系统必须是用带 <span class="mono">-O extra_attr,project_quota</span> 的方式创建的，否则连 project ID 都设不了，日志里会出现 <span class="mono">chattr: Operation not supported while setting project</span>。本应用会自动带上这个参数；如果你用别的工具手动建过 f2fs 卷，记得检查这一点 —— 该特性只能在 mkfs 时决定，事后补不了。</p>
 
     <h3>我推荐怎么用</h3>
-    <p><b>新建盘就上「飞牛空间（XFS）」</b> —— 写读都在 230+ MiB/s、写放大 1.00×、删除完全回收，是七种里唯一三项全优的；而且只有 /vol&lt;N&gt; 才能被飞牛 App 和共享识别。<br>
+    <p><b>新建盘就上「飞牛空间（XFS）」</b> —— 写读都在 230+ MiB/s、写放大 1.00×、删除完全回收，是八种里唯一三项全优的；而且只有 /vol&lt;N&gt; 才能被飞牛 App 和共享识别。<br>
     只是自己用、不需要飞牛管理，选 <b>「XFS（zoned）」</b>，少一层依赖。<br>
     盘上主要是<b>大量小文件</b>（照片缩略图、文档、代码），换 <b>「飞牛空间（F2FS）」</b>，2000 个小文件 0.2 秒 vs XFS 的 0.7 秒。<br>
     <b>不要用 Btrfs（zoned）</b>，也不要把 zonefs 当日常盘。</p>
-    <p><b>如果容量限额对你重要</b>（多用户各自限配额），那就只能用 <b>飞牛空间（BTRFS）</b> —— 它是唯一能让飞牛配额真正生效的格式，代价是写入要穿过 dm-zoned 的区带映射，大文件复制会慢。反过来，如果你只关心「谁能访问哪些目录」而不设容量上限，XFS 就够了，权限位完全正常。</p>
-    <p><b>如果要做只写不删的归档</b>（监控录像、素材库），btrfs 直接建区带（外置栏的 Btrfs（zoned））最接近原生，权限走内核原生路径；但填充超过 65% 再删东西就会 ENOSPC 死锁。</p>
+    <p><b>如果需要团队空间或容量限额，只能用飞牛空间（BTRFS）</b> —— 这两项功能都走飞牛的限额函数，而它只认 btrfs 和 ext4。XFS / F2FS 空间上团队空间建不出来、容量限额也不生效（已实测）。代价是性能：它走 dm-zoned，写入要穿区带映射、随机区回收会写放大，大文件复制会慢。</p>
+    <p><b>如果只要上面这些之外的普通用法</b>（单用户或几个用户共用、靠共享权限控制访问），XFS 就够了：权限位完全正常，读写删都正常，性能还更好。F2FS 同理，小文件更快。</p>
+    <p><b>如果要做只写不删的归档</b>（监控录像、素材库），选「飞牛原生空间（BTRFS 区带）」或外置栏的「Btrfs（zoned）」：权限和配额都走内核原生路径；但填充超过 65% 再删东西会 ENOSPC 死锁。</p>
 
     <h3>挂载与解除链接</h3>
     <p>外置卷可直接在本应用挂载或「解除链接」。解除前请关闭正在访问目录的应用、终端和文件共享；完成后界面会重新核对挂载状态。若仍被占用，会保留已挂载状态并显示原因。飞牛空间的挂载点由飞牛管，请在飞牛「存储空间管理」中卸载。</p>

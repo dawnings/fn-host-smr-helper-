@@ -41,10 +41,16 @@ ZONEFS = "zonefs"
 XFS_ZONED = "xfs-zoned"
 FNOS_XFS = "fnos-xfs"
 FNOS_F2FS = "fnos-f2fs"
+# dm-linear + btrfs 直接建在区带上。飞牛的原生文件系统就是 btrfs，所以这条路
+# 不需要任何文件系统层面的兼容层：shim 看到魔术值既不是 XFS 也不是 f2fs 就
+# 原样放行，飞牛照它自己的 btrfs 流程挂载，trimacl 和 qgroups 全部走内核原生
+# 路径。代价是 btrfs 区带模式有已知的删除回收问题（见使用指南）。
+FNOS_BTRFS = "fnos-btrfs"
 F2FS_ZONED = "f2fs-zoned"
 # fnOS 存储空间：dm-linear + 一个能当 btrfs 用的文件系统。
-FNOS_MODES = (FNOS_XFS, FNOS_F2FS)
-MODES = (NATIVE, BTRFS_ZONED, ZONEFS, XFS_ZONED, F2FS_ZONED, FNOS_XFS, FNOS_F2FS)
+FNOS_MODES = (FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
+MODES = (NATIVE, BTRFS_ZONED, ZONEFS, XFS_ZONED, F2FS_ZONED,
+         FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
 ALIASES = {"external": BTRFS_ZONED}
 RECOMMENDED = XFS_ZONED
 
@@ -121,9 +127,11 @@ MODE_INFO = {
                 "不再是「未使用」。",
         "perf": "与裸盘 XFS 相同（dm-linear 实测零开销）：顺序写 233-236 MiB/s、"
                 "读 237 MiB/s、写放大 1.00x。",
-        "warning": "开机需要本应用重建映射；飞牛侧的 scrub、配额、快照对 XFS 不适用，"
-                   "点了会报错。切勿点飞牛的「尝试修复」——它会执行 LVM/mdadm 命令，"
-                   "而这里的 XFS 直接建在裸盘上，那些命令会破坏文件系统。",
+        "warning": "建不了团队空间、也用不了容量限额：这两项都调用飞牛的限额函数，"
+                   "而它只认 btrfs 和 ext4，XFS 上直接失败（已实测）。普通用户目录、"
+                   "共享和权限位都正常。开机需要本应用重建映射；飞牛侧的 scrub、"
+                   "快照对 XFS 不适用，点了会报错。切勿点飞牛的「尝试修复」——它会执行"
+                   " LVM/mdadm 命令，而这里的 XFS 直接建在裸盘上，那些命令会破坏文件系统。",
     },
     FNOS_F2FS: {
         "label": "飞牛原生空间（F2FS）",
@@ -132,8 +140,23 @@ MODE_INFO = {
                 "同样显示在飞牛「存储空间管理」里，硬盘页也认成员盘。",
         "perf": "外置卷实测：顺序写 204 MiB/s（XFS 171）、2000 小文件 0.2 s（XFS 0.7s）；"
                 "O_DIRECT 写 161、读 209 略低于 XFS。",
-        "warning": "比 XFS 多两个代价：预占约 1.3% 容量做 GC（14T 盘约 190 GB），"
-                   "飞牛会把它算成已用；长期反复增删后的回收行为不如 XFS 可预期。"
+        "warning": "同样建不了团队空间、用不了容量限额（飞牛的限额函数只认 btrfs "
+                   "和 ext4）。另外比 XFS 多两个代价：预占约 1.3% 容量做 GC"
+                   "（14T 盘约 190 GB），飞牛会把它算成已用；长期反复增删后的回收"
+                   "行为不如 XFS 可预期。同样切勿点飞牛的「尝试修复」。",
+    },
+    FNOS_BTRFS: {
+        "label": "飞牛原生空间（BTRFS 区带）",
+        "tool": "mkfs.btrfs",
+        "desc": "建一层 dm-linear 并登记到飞牛，直接把 btrfs 建在区带上。"
+                "btrfs 是飞牛的原生文件系统，所以这条路不需要任何文件系统兼容层："
+                "飞牛用自己那套挂载流程就能识别，权限（trimacl）和配额（qgroups）"
+                "都走内核原生路径，是唯一能让飞牛配额真正生效的 SMR 空间。",
+        "perf": "与裸盘 btrfs（zoned）相同：Btrfs 在区带上顺序写接近盘速，"
+                "但随机写要等区带回收。",
+        "warning": "btrfs 区带模式有已知的删除回收问题：反复增删后空间无法回收，"
+                   "实测填充到约 65% 就可能进入 ENOSPC 死锁，删不掉东西只能重格式化。"
+                   "适合「只写不删」的归档，不适合会反复替换的影视库。"
                    "同样切勿点飞牛的「尝试修复」。",
     },
 }
@@ -562,11 +585,15 @@ DM_NAME_RE = re.compile(r"^trim_[0-9a-f_]+-0$")
 F2FS_FEATURES = "extra_attr,project_quota"
 
 # 模式到内核文件系统的映射。需要显式 -t 的地方用它，避免把模式名当成 fstype。
-FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs"}
+FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs", FNOS_BTRFS: "btrfs"}
 
 FNOS_MOUNT_OPTIONS = {
     FNOS_XFS: "prjquota,max_open_zones=128",
     FNOS_F2FS: "mode=lfs,prjquota",
+    # 与飞牛自己建的 btrfs 空间保持一致：trimacl 打开文件系统层的权限位支持，
+    # space_cache=v2 是当前内核的默认空闲空间缓存。不加 ssd/discard：区带盘上
+    # discard 会触发区带重置，得不偿失。btrfs 的配额走 qgroups，不需要 prjquota。
+    FNOS_BTRFS: "trimacl,space_cache=v2",
 }
 MOUNT_BACKUP_DIR = Path("/tmp")
 MOUNT_BACKUP_KEEP = 3
@@ -1131,12 +1158,18 @@ def _format_fnos_space(device, serial, model, var, mode=FNOS_XFS):
         if mode == FNOS_F2FS:
             # -m 是"按区带布局"，缺了它 mkfs.f2fs 会拒绝 host-managed 设备。
             run(["mkfs.f2fs", "-m", "-f", "-O", F2FS_FEATURES, mapper], timeout=1800)
+        elif mode == FNOS_BTRFS:
+            # 区带 btrfs 必须 -d single -m single：区带上不能做 RAID，也不能让
+            # 元数据跨区带随意布局。mkfs.btrfs 会自动识别 host-managed 设备并
+            # 打开 zoned 特性（实测 Incompat features 里出现 zoned）。
+            run(["mkfs.btrfs", "-f", "-d", "single", "-m", "single", mapper],
+                timeout=1800)
         else:
             run(["mkfs.xfs", "-f", mapper], timeout=1800)
         run(["udevadm", "settle", "--timeout=10"], check=False)
         fstype = (run(["blkid", "-o", "value", "-s", "TYPE", mapper],
                       check=False).stdout or "").strip()
-        expected = "f2fs" if mode == FNOS_F2FS else "xfs"
+        expected = FNOS_FSTYPES.get(mode, "xfs")
         if fstype != expected:
             raise RuntimeError("格式化后 blkid 报告的类型是 {!r}，不是 {}，已回滚。"
                                .format(fstype, expected))

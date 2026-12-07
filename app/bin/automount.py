@@ -79,8 +79,10 @@ NATIVE = "native"
 # table's uuid, so it is handled separately from the /vol00 modes above.
 FNOS_XFS = "fnos-xfs"
 FNOS_F2FS = "fnos-f2fs"
-FNOS_MODES = (FNOS_XFS, FNOS_F2FS)
-FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs"}
+# dm-linear + btrfs 直接建在区带上：飞牛的原生文件系统，不需要兼容层。
+FNOS_BTRFS = "fnos-btrfs"
+FNOS_MODES = (FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
+FNOS_FSTYPES = {FNOS_XFS: "xfs", FNOS_F2FS: "f2fs", FNOS_BTRFS: "btrfs"}
 # 与 force_initialize.FNOS_MOUNT_OPTIONS 保持一致：prjquota 是必需的。
 # 飞牛给用户目录设 project ID 做配额，不挂 prjquota 时 f2fs 会 EOPNOTSUPP，
 # 用户目录和团队目录都建不出来。
@@ -93,6 +95,8 @@ BARE_MOUNT_OPTIONS = {"xfs-zoned": "max_open_zones=128",
 FNOS_MOUNT_OPTIONS = {
     FNOS_XFS: "prjquota,max_open_zones=128",
     FNOS_F2FS: "mode=lfs,prjquota",
+    # 与 force_initialize 保持一致：btrfs 走飞牛原生路径，只开 trimacl。
+    FNOS_BTRFS: "trimacl,space_cache=v2",
 }
 DM_DIR = Path("/dev/mapper")
 DM_NAME_RE = re.compile(r"^trim_[0-9a-f_]+-0$")

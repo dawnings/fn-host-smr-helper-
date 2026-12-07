@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.1.39';
+  const PACKAGE_VERSION = '0.2.1';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -46,11 +46,15 @@
   // 后端管理的 dm-zoned + LVM 卷，所以单独一个 family。
   const FNOS_XFS = 'fnos-xfs';
   const FNOS_F2FS = 'fnos-f2fs';
+  /* dm-linear + btrfs 直接建在区带上。btrfs 是飞牛的原生文件系统，这条路不需要
+     任何兼容层：飞牛照着它自己的 btrfs 流程挂载，权限和配额都走内核原生路径。 */
+  const FNOS_BTRFS = 'fnos-btrfs';
   /* 飞牛存储空间：由飞牛「存储空间管理」接管，挂载点在 /vol<N>。 */
-  const FNOS_MODES = [FNOS_XFS, FNOS_F2FS];
+  const FNOS_MODES = [FNOS_XFS, FNOS_F2FS, FNOS_BTRFS];
 
   // 卡片顺序：推荐项排在最前，native 与 fnos-xfs 作为飞牛侧选项放最后。
-  const FORMAT_MODE_ORDER = ['xfs-zoned', 'f2fs-zoned', 'btrfs-zoned', 'zonefs', 'native', 'fnos-xfs', 'fnos-f2fs'];
+  const FORMAT_MODE_ORDER = ['xfs-zoned', 'f2fs-zoned', 'btrfs-zoned', 'zonefs',
+    'native', 'fnos-xfs', 'fnos-f2fs', 'fnos-btrfs'];
   const DEFAULT_FORMAT_MODE = 'xfs-zoned';
 
   // 提交按钮上的短名字，完整 label 会把按钮撑太宽。
@@ -61,7 +65,8 @@
     'xfs-zoned': 'XFS',
     'f2fs-zoned': 'F2FS',
     'fnos-xfs': '飞牛 XFS',
-    'fnos-f2fs': '飞牛 F2FS'
+    'fnos-f2fs': '飞牛 F2FS',
+    'fnos-btrfs': '飞牛 Btrfs'
   };
 
   const MODE_LABELS = {
@@ -72,7 +77,8 @@
     'xfs-zoned': 'XFS（zoned）',
     'f2fs-zoned': 'F2FS（zoned）',
     'fnos-xfs': '飞牛原生空间（XFS）',
-    'fnos-f2fs': '飞牛原生空间（F2FS）'
+    'fnos-f2fs': '飞牛原生空间（F2FS）',
+    'fnos-btrfs': '飞牛原生空间（BTRFS 区带）'
   };
 
   const FILESYSTEM_LABELS = {
@@ -80,7 +86,8 @@
     zonefs: 'zonefs', 'xfs-zoned': 'XFS（zoned）',
     'f2fs-zoned': 'F2FS（zoned）',
     'fnos-xfs': 'XFS',
-    'fnos-f2fs': 'F2FS'
+    'fnos-f2fs': 'F2FS',
+    'fnos-btrfs': 'BTRFS（zoned）'
   };
 
   /* 唯一的主操作/操作集合定义。family 只描述能力，不再依赖后端 managed 标志。 */
@@ -215,14 +222,21 @@
       id: 'fnos-xfs', label: '飞牛原生空间（XFS）',
       desc: '建一层 dm-linear 并登记到飞牛，格式化成 XFS：在飞牛「存储空间管理」里显示为 /vol<N>，硬盘页也会把这块盘认作该空间的成员盘，不再是「未使用」。',
       perf: '与裸盘 XFS 相同（dm-linear 实测零开销）：顺序写 233-236 MiB/s、读 237 MiB/s、写放大 1.00×。',
-      warning: '开机需要本应用重建映射；飞牛侧的 scrub、配额、快照对 XFS 不适用，点了会报错。切勿点飞牛的「尝试修复」——它会执行 LVM/mdadm 命令，而这里的 XFS 直接建在裸盘上，那些命令会破坏文件系统。',
+      warning: '建不了团队空间、也用不了容量限额：这两项都调用飞牛的限额函数，而它只认 btrfs 和 ext4，XFS 上直接失败（已实测）。普通用户目录、共享和权限位都正常。开机需要本应用重建映射；飞牛侧的 scrub、快照对 XFS 不适用，点了会报错。切勿点飞牛的「尝试修复」——它会执行 LVM/mdadm 命令，而这里的 XFS 直接建在裸盘上，那些命令会破坏文件系统。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。'
     },
     {
       id: 'fnos-f2fs', label: '飞牛原生空间（F2FS）',
       desc: '建一层 dm-linear 并登记到飞牛，格式化成 F2FS（LFS 模式）：同样显示在飞牛「存储空间管理」里，硬盘页也认成员盘。',
       perf: '外置卷实测：顺序写 204 MiB/s（XFS 171）、2000 小文件 0.2 s（XFS 0.7s）；O_DIRECT 写 161、读 209 略低于 XFS。',
-      warning: '比 XFS 多两个代价：预占约 1.3% 容量做 GC（14T 盘约 190 GB），飞牛会把它算成已用；长期反复增删后的回收行为不如 XFS 可预期。同样切勿点飞牛的「尝试修复」。',
+      warning: '同样建不了团队空间、用不了容量限额（飞牛的限额函数只认 btrfs 和 ext4）。另外比 XFS 多两个代价：预占约 1.3% 容量做 GC（14T 盘约 190 GB），飞牛会把它算成已用；长期反复增删后的回收行为不如 XFS 可预期。同样切勿点飞牛的「尝试修复」。',
+      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。'
+    },
+    {
+      id: 'fnos-btrfs', label: '飞牛原生空间（BTRFS 区带）',
+      desc: '建一层 dm-linear 并登记到飞牛，直接把 btrfs 建在区带上。btrfs 是飞牛的原生文件系统，这条路不需要任何兼容层：权限（trimacl）和配额（qgroups）都走内核原生路径，是唯一能让飞牛配额真正生效的 SMR 空间。',
+      perf: '与裸盘 btrfs（zoned）相同：顺序写接近盘速，随机写要等区带回收。',
+      warning: 'btrfs 区带模式有已知的删除回收问题：反复增删后空间无法回收，实测填充到约 65% 就可能进入 ENOSPC 死锁，删不掉东西只能重格式化。适合「只写不删」的归档，不适合会反复替换的影视库。同样切勿点飞牛的「尝试修复」。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。'
     }
   ];
@@ -2125,7 +2139,7 @@
   /* 格式化弹窗分两个 tab：飞牛空间（由飞牛「存储空间管理」接管）和
      外置存储（本应用挂到 /vol00）。同一个文件系统在两边含义不同，混在一屏里
      用户很难分清「格式化后这块盘归谁管」。 */
-  const FNOS_TAB_MODES = ['native', 'fnos-xfs', 'fnos-f2fs'];
+  const FNOS_TAB_MODES = ['native', 'fnos-xfs', 'fnos-f2fs', 'fnos-btrfs'];
   function formatTabOf(mode) {
     return FNOS_TAB_MODES.indexOf(mode) >= 0 ? 'fnos' : 'external';
   }

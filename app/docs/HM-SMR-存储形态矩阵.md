@@ -17,7 +17,7 @@
 
 顺序写是 SMR 的强项；随机写会不断触发区带回收，这是各文件系统表现拉开差距的根本原因。
 
-## 二、七种形态对比
+## 二、八种形态对比
 
 | 形态 | 挂载点 | 飞牛可见 | 可用容量 | 顺序写 | 顺序读 | 删除回收 | 2000 小文件 |
 |---|---|---|---|---|---|---|---|
@@ -25,6 +25,7 @@
 | 飞牛空间（XFS） | `/vol<N>` | **是** | 12.7 TiB | **234** | **237** | **100%** | 0.7 s |
 | F2FS（zoned） | `/vol00/<名字>` | 否 | 12.7 TiB − 190 GB | 204 / 161† | 209 / 218† | 正常 | **0.2 s** |
 | 飞牛空间（F2FS） | `/vol<N>` | **是** | 12.7 TiB − 190 GB | 204 / 161† | 209 / 218† | 正常 | **0.2 s** |
+| 飞牛空间（BTRFS 区带） | `/vol<N>` | **是** | 12.7 TiB | 接近盘速 | 接近盘速 | **✗ 死锁** | 一般 |
 | Btrfs（zoned） | `/vol00/<名字>` | 否 | 12.7 TiB | 接近盘速 | 接近盘速 | **✗ 死锁** | 一般 |
 | zonefs | `/vol00/<名字>` | 否 | **128.7 GiB** | 最快 | 最快 | **✗ 不能删** | 不适合 |
 | dm-zoned（原生，旧） | `/vol<N>` | 是 | 12.7 TiB | 严重劣化 | — | 写放大 | 不适合 |
@@ -52,7 +53,7 @@
 
 | 场景 | 推荐 | 理由 |
 |---|---|---|
-| **影视 / 音乐库**（大文件、顺序写、读多、会删） | **飞牛空间（XFS）** | 写 234 / 读 237 MiB/s、写放大 1.00×、删除 100% 回收，七种里唯一三项全优 |
+| **影视 / 音乐库**（大文件、顺序写、读多、会删） | **飞牛空间（XFS）** | 写 234 / 读 237 MiB/s、写放大 1.00×、删除 100% 回收，八种里唯一三项全优 |
 | 同上，但不需要飞牛共享/权限 | **XFS（zoned）** | 少一层 dm-linear 和飞牛登记，故障排查面更小 |
 | 需要飞牛 App / 共享 / 权限访问 | **飞牛空间（XFS 或 F2FS）** | 只有 `/volN` 能被飞牛生态识别 |
 | **大量小文件**（照片缩略图、文档、代码） | **飞牛空间（F2FS）** | 2000 个小文件 0.2 s vs XFS 0.7 s，快 3.5 倍；代价是 190 GB 预占、O_DIRECT 写低 15% |
@@ -64,17 +65,61 @@
 
 ## 五、权限（ACL）与配额
 
+### 两条硬限制
+
 飞牛给每个用户目录（`/volN/1000`）和团队目录（`/volN/@team`）写两类数据：
-**trimacl 扩展属性**（权限位）和 **project ID**（配额记账）。
+**trimacl 扩展属性**（权限位）和 **project ID / 限额**（容量配额）。
+第二类只对 btrfs 和 ext4 有实现，这是下面两条限制的根源。
 
-| 格式 | trimacl 权限 | project ID 配额 | 实测/依据 |
+#### 限制一：建不了团队空间（已实测）
+
+飞牛创建团队空间时会调用**限额函数**给团队目录设配额，而该函数只认
+btrfs（qgroups）和 ext4（prjquota）。在 XFS / F2FS 空间上这一步直接失败，
+表现为团队空间创建不成功。
+
+普通用户目录、共享、权限位都不受影响 —— 能正常读写删文件。
+
+#### 限制二：容量限额不可用
+
+| 格式 | trimacl 权限 | 配额 / 限额 | 失败点 |
 |---|---|---|---|
-| 飞牛空间（BTRFS） | ✔ 内核原生 | ✔ qgroups | 飞牛的 trimacl 内核补丁就是给 btrfs/ext4 写的 |
-| 飞牛空间（XFS） | ✔ 经兼容层映射 | ⚠ 能设 ID，限额不生效 | 内核：`XFS (dm-4): Cannot turn on quotas for realtime filesystem`；`xfs_info` 显示 `zoned=1`，区带盘即 realtime device |
-| 飞牛空间（F2FS） | ✔ 经兼容层映射 | ⚠ 文件系统支持，飞牛不认 | 需 mkfs 开 `project_quota`（否则 `chattr -p` 直接 EOPNOTSUPP）；开了之后内核侧 `/sys/fs/f2fs/<dev>/features` 能看到 `projquota quota_ino`，但飞牛界面仍判不可用 |
-| 外置（XFS/F2FS/Btrfs/zonefs） | — | — | 挂 `/vol00`，不参与飞牛权限体系 |
+| 飞牛空间（BTRFS） | ✔ 内核原生 | ✔ qgroups | 无 |
+| 飞牛空间（BTRFS 区带） | ✔ 内核原生 | ✔ qgroups | 配额可用；但区带 btrfs 有删除回收问题 |
+| 飞牛空间（XFS） | ✔ 经兼容层映射 | ✗ 不可用 | 内核就拒绝：`Cannot turn on quotas for realtime filesystem`；飞牛层无 XFS 路径 |
+| 飞牛空间（F2FS） | ✔ 经兼容层映射 | ✗ 不可用 | 文件系统层已开 project_quota，但飞牛层无 F2FS 路径 |
+| 外置（全部） | — | — | 挂 `/vol00`，不参与权限与配额体系 |
 
-### f2fs 的 project_quota 特性（重要）
+XFS 这边是内核层就拒绝的，日志原文：
+
+```
+XFS (dm-4): EXPERIMENTAL zoned RT device feature enabled. Use at your own risk!
+XFS (dm-4): 51632 zones of 65536 blocks (128 max open zones)
+XFS (dm-4): Cannot turn on quotas for realtime filesystem
+```
+
+区带盘被 XFS 当作 realtime device，而 XFS 不允许在 RT 文件系统上启用配额。
+挂载时传 `prjquota` 会被静默忽略，`/proc/mounts` 仍显示 `noquota`。
+
+**要团队空间或容量限额，只能用 btrfs。**
+
+#### 为什么 f2fs 的配额“看起来是开的”
+
+f2fs 这边文件系统层的配额确实启用了：
+
+```
+/sys/fs/f2fs/dm-N/features = blkzoned, extra_attr, projquota, quota_ino, pin_file
+/proc/mounts  /volN        = ...,mode=lfs,...,prjquota,...
+```
+
+但飞牛按文件系统类型分支，没有 F2FS 的代码路径，所以界面仍判不可用。
+这不是配置问题，改配置解决不了。
+
+#### 顺带排除一个误判方向
+
+数据库里 `storage` / `user_storage` 两张表是云存储（115 Open、WebDAV）用的，
+与本地空间配额无关 —— 本地配额完全靠文件系统实现。
+
+### f2fs 的 project_quota 特性（细节）
 
 `mkfs.f2fs` 默认**不开** project quota。不开的下场：
 
@@ -94,37 +139,6 @@ getfattr -d -m - /volN/1000          # 应看到 user.smr_trim_acl
 getfattr -d -m - /volN/@team         # 应看到 trusted.trim_team_id + user.smr_trim_acl
 chattr -p 1000 /volN/1000            # rc=0
 ```
-
-### 配额（容量限额）：两种 SMR 空间都用不了
-
-这是**实测结论**，不是配置问题：
-
-| 层 | XFS（zoned） | F2FS |
-|---|---|---|
-| 内核/文件系统 | ✗ 直接拒绝 | ✓ 已启用 |
-| 依据 | `Cannot turn on quotas for realtime filesystem` | `/sys/fs/f2fs/dm-N/features = blkzoned, extra_attr, projquota, quota_ino, pin_file` |
-| 飞牛层 | ✗ 无代码路径 | ✗ 无代码路径 |
-
-飞牛的配额实现只覆盖它自己的两种文件系统：btrfs 走 qgroups、ext4 走 prjquota。
-它按文件系统类型分支，**没有 XFS / F2FS 的路径**，所以界面上判定为不可用。
-
-> 注意：数据库里 `storage` / `user_storage` 两张表是云存储（115 Open、WebDAV）
-> 用的，与本地空间配额无关 —— 本地配额完全靠文件系统实现。
-
-**结论**：要按用户限容量，只能用飞牛空间（BTRFS）。
-
-### XFS 的配额限制（内核硬限制）
-
-```
-XFS (dm-4): EXPERIMENTAL zoned RT device feature enabled. Use at your own risk!
-XFS (dm-4): 51632 zones of 65536 blocks (128 max open zones)
-XFS (dm-4): Cannot turn on quotas for realtime filesystem
-```
-
-区带盘被 XFS 当作 realtime device，而 XFS 不允许在 RT 文件系统上启用配额。
-挂载时传 `prjquota` 会被静默忽略，`/proc/mounts` 仍显示 `noquota`。
-**后果**：权限位和 project ID 都能写，飞牛建目录正常，但**容量限额不会生效**。
-要限额必须用 btrfs。
 
 ## 六、并发与带宽实测
 
