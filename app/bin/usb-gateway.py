@@ -17,6 +17,26 @@ import time
 from threading import RLock
 from urllib.parse import urlsplit
 
+# Unix socket 没有网络层的身份，getpeereid 那一套在 Linux 上要走 SO_PEERCRED。
+# 拿到的 uid/gid/pid 用来做审计日志：这个 socket 的前面是 root 权限的磁盘操作，
+# 「谁调用的」必须留痕，否则出事后无法回溯。
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+
+
+def peer_credential(sock):
+    """Return (uid, gid, pid) of the process on the other end, or None."""
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, 12)
+    except (OSError, AttributeError):
+        return None
+    import struct
+    try:
+        pid, uid, gid = struct.unpack("3i", raw)
+    except struct.error:
+        return None
+    return uid, gid, pid
+
+
 from scan import scan
 from native_registry import rebuild
 import link_policy
@@ -133,6 +153,10 @@ class Gateway(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(30)
+        # 必须在 accept 之后立刻取：SO_PEERCRED 只在连接存活时有效。
+        self.peer = peer_credential(self.request)
+        # 越来越懒的服务：keep-alive 关闭，一个连接一个请求，凭据才对得上。
+        self.close_connection = True
         super().setup()
 
     def address_string(self):
@@ -140,6 +164,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         pass
+
+    def audit(self, action, detail=""):
+        """Record who asked for a privileged operation.
+
+        The socket front-ends root-level work (dmsetup, mount, psql).  Without
+        this line there is no way to tell afterwards whether a change came from
+        the fnOS web tier or from some other local process.
+        """
+        uid, gid, pid = self.peer if self.peer else ("?", "?", "?")
+        print("audit: action={} uid={} gid={} pid={} {}".format(
+            action, uid, gid, pid, detail), flush=True)
 
     def do_GET(self):
         self.dispatch()
@@ -220,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST":
             self.send_error(405)
             return
+        self.audit("association-enable")
         if (self.headers.get("Transfer-Encoding") or
                 self.headers.get_all("Content-Length", []) != ["0"]):
             self.send_error(400)
@@ -373,6 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST":
             self.send_error(405)
             return
+        self.audit("release-empty-mapping")
         try:
             lengths = self.headers.get_all("Content-Length", [])
             if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
@@ -509,6 +546,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST":
             self.send_error(405)
             return
+        self.audit("format-mount")
         self.connection.settimeout(300)
         status, data = 200, {"ok": False, "error": "挂载请求处理失败。"}
         try:
@@ -652,6 +690,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST":
             self.send_error(405)
             return
+        self.audit("reconcile-apply")
         status, data = 200, {"ok": False, "error": "重建卷记录失败。"}
         try:
             lengths = self.headers.get_all("Content-Length", [])
@@ -717,6 +756,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "POST":
             self.send_error(405)
             return
+        self.audit("deps-install")
         self.connection.settimeout(3600)
         status, data = 200, {"ok": False, "error": "补齐依赖失败。"}
         try:
@@ -784,6 +824,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command not in {"GET", "POST"}:
             self.send_error(405)
             return
+        if self.command == "POST":
+            self.audit("repair-mapping")
         if self.command == "POST":
             # Unmounting the volume and rebuilding the mapping takes longer
             # than the generic request timeout.
@@ -878,6 +920,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command not in {"GET", "POST"}:
             self.send_error(405)
             return
+        if self.command == "POST":
+            self.audit("link-policy")
         status = 200
         data = {"ok": False, "error": "链路策略请求处理失败。"}
         try:
@@ -1135,9 +1179,24 @@ def main():
     try:
         if not backend.start():
             return
+        # Unix socket 的初始权限来自 umask。默认 022 得到 0755（别人没有写位，
+        # 连不上）；但若进程 umask 是 0，socket 会先是 0777 —— 在下面 chmod 生效
+        # 之前的那段时间里，任何本地用户都能连上来发指令。收紧到 077，让这个
+        # 窗口期最坏也只有 0700。
+        os.umask(0o077)
         with Gateway(gateway, upstream, args.sysfs, args.root, args.var, backend) as server:
             try:
-                gateway.chmod(stat.S_IMODE(upstream.stat().st_mode))
+                # 跟随上游 socket 的权限：能连上 app.sock 的一方也应该能连到这里，
+                # 前端由飞牛 Web 层代理，它需要的正是上游给出的那一份权限。
+                mode = stat.S_IMODE(upstream.stat().st_mode)
+                gateway.chmod(mode)
+                if mode & 0o007:
+                    print("警告：{} 权限是 {:04o}，任何本地用户都能连接并执行磁盘操作。"
+                          "请确认上游 app.sock 是否真的需要这么宽。"
+                          .format(gateway, mode), flush=True)
+                else:
+                    print("gateway socket {} 权限 {:04o}（其他用户不可写）。"
+                          .format(gateway, mode), flush=True)
                 if not stopping and os.environ.get("SMR_SKIP_STARTUP_IDENTIFY") != "1":
                     queue_startup_identify(command)
                 server.timeout = 0.25
