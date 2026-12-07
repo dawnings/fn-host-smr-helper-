@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.2.4';
+  const PACKAGE_VERSION = '0.1.0';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -209,7 +209,7 @@
       id: 'f2fs-zoned', label: 'F2FS（zoned）',
       desc: '裸盘 F2FS，LFS 模式，挂到 /vol00。',
       perf: '照片、文档、代码这类大量小文件。',
-      warning: '预占约 190 GB；飞牛 App 和共享看不到这个目录。',
+      warning: '在 14T 的 HC620 上预占约 190 GB；飞牛 App 和共享看不到这个目录。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {
@@ -230,7 +230,7 @@
       id: 'fnos-f2fs', label: '飞牛原生空间（F2FS）',
       desc: 'dm-linear + F2FS，飞牛里显示为 /vol<N>。',
       perf: '照片、文档、代码这类大量小文件。',
-      warning: '建不了团队空间和容量限额；预占约 190 GB。',
+      warning: '建不了团队空间和容量限额；在 14T 的 HC620 上预占约 190 GB。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
     },
     {

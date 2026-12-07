@@ -180,7 +180,7 @@
     <table class="help-table">
       <tr><th>格式</th><th>位置</th><th>适合</th><th>限制</th></tr>
       <tr><td>飞牛空间（XFS）</td><td>/vol&lt;N&gt;</td><td>影视库、备份、大文件长期存放，可反复增删</td><td>无团队空间、无容量限额</td></tr>
-      <tr><td>飞牛空间（F2FS）</td><td>/vol&lt;N&gt;</td><td>照片、文档、代码这类大量小文件</td><td>无团队空间、无容量限额；预占约 190 GB</td></tr>
+      <tr><td>飞牛空间（F2FS）</td><td>/vol&lt;N&gt;</td><td>照片、文档、代码这类大量小文件</td><td>无团队空间、无容量限额；14T 的 HC620 上预占约 190 GB</td></tr>
       <tr><td>飞牛空间（BTRFS 区带）</td><td>/vol&lt;N&gt;</td><td>要团队空间或容量限额、以写入为主（监控、素材入库）</td><td>填到约 65% 后再删会死锁</td></tr>
       <tr><td>飞牛空间（BTRFS）</td><td>/vol&lt;N&gt;</td><td>要团队空间、又会反复删改的库</td><td>写入慢，大文件复制明显变慢</td></tr>
       <tr><td>XFS / F2FS（zoned）</td><td>/vol00</td><td>同对应的飞牛空间，但不需要飞牛共享与权限</td><td>飞牛 App、共享看不到</td></tr>

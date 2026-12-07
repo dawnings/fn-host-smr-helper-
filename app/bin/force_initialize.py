@@ -114,7 +114,7 @@ MODE_INFO = {
         "tool": "mkfs.f2fs",
         "desc": "裸盘 F2FS，LFS 模式，挂到 /vol00。",
         "perf": "照片、文档、代码这类大量小文件。",
-        "warning": "预占约 190 GB；飞牛 App 和共享看不到这个目录。",
+        "warning": "在 14T 的 HC620 上预占约 190 GB；飞牛 App 和共享看不到这个目录。",
     },
     FNOS_XFS: {
         "label": "飞牛原生空间（XFS）",
@@ -128,7 +128,7 @@ MODE_INFO = {
         "tool": "mkfs.f2fs",
         "desc": "dm-linear + F2FS，飞牛里显示为 /vol<N>。",
         "perf": "照片、文档、代码这类大量小文件。",
-        "warning": "建不了团队空间和容量限额；预占约 190 GB。",
+        "warning": "建不了团队空间和容量限额；在 14T 的 HC620 上预占约 190 GB。",
     },
     FNOS_BTRFS: {
         "label": "飞牛原生空间（BTRFS 区带）",
