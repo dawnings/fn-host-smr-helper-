@@ -23,8 +23,11 @@ from urllib.parse import urlsplit
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 
 
-# 这两个 socket 前面是 root 级操作（dmsetup、mount、psql、apt），只允许 root
-# 连接。权限和请求层两道都做：权限被误改时，SO_PEERCRED 那一道还能拦住。
+# 本应用自己的 socket 前面是 root 级操作（dmsetup、mount、psql、apt），只允许
+# root 连接。权限和请求层两道都做：权限被误改时 SO_PEERCRED 那一道还能拦住。
+#
+# 上游 app.sock 由后端自己创建，权限归它，本应用只读不改 —— 见
+# describe_socket()。
 ROOT_ONLY_SOCKET_MODE = 0o600
 
 
@@ -37,6 +40,27 @@ def restrict_socket(path, label):
         print("无法收紧 {} 的权限：{}".format(label, error), flush=True)
         return
     print("{} {} 权限 {:04o}".format(label, path, mode), flush=True)
+
+
+def describe_socket(path, label):
+    """Report a socket file mode without touching it.
+
+    app.sock 是后端自己建的，权限归它 —— 我们不改别人的东西，但要把它的
+    实际状态记进日志：如果它世界可写，本机任何用户都能绕开网关直接连上游，
+    这条信息必须让运维看见。
+    """
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError as error:
+        print("读不到 {} 的权限：{}".format(label, error), flush=True)
+        return
+    if mode & 0o007:
+        print("提示：{} {} 权限 {:04o}，其他用户可写。它不由本应用创建，"
+              "本应用不改它；如需收紧请在上游处理。"
+              .format(label, path, mode), flush=True)
+    else:
+        print("{} {} 权限 {:04o}（其他用户不可写）。".format(label, path, mode),
+              flush=True)
 
 
 def peer_credential(sock):
@@ -1176,9 +1200,9 @@ class Backend:
         self.upstream.unlink(missing_ok=True)
         if not self.start():
             raise RuntimeError("Application is stopping")
-        # 后端重启会重建 app.sock，权限回到二进制自己的默认值。这里必须再收紧
-        # 一次，否则「重载一次就把 0666 带回来」——三处调用点都靠这一行兜住。
-        restrict_socket(self.upstream, "backend socket (reload)")
+        # 后端重启会重建 app.sock，权限回到它自己的默认值。那是上游的事，
+        # 本应用不改；重记一次，让日志里始终是最新的实际状态。
+        describe_socket(self.upstream, "backend socket (reload)")
 
     def running(self):
         with self.lock:
@@ -1225,10 +1249,9 @@ def main():
     try:
         if not backend.start():
             return
-        # 两个 socket 都只给 root。上游 app.sock 是后端二进制建的，它如果把权限
-        # 设成 0666，本机任何用户都能绕开网关直接连上游发指令 —— 网关这边做得再
-        # 严也没用，所以必须一并收紧。
-        restrict_socket(upstream, "backend socket")
+        # 上游 app.sock 是后端自己建的，权限归它，本应用不修改，只记录实际
+        # 权限 —— 它要是世界可写，那是上游的暴露面，需要让运维看见。
+        describe_socket(upstream, "backend socket")
         # Unix socket 的初始权限来自 umask。默认 022 得到 0755（别人没有写位，
         # 连不上）；但若进程 umask 是 0，socket 会先是 0777 —— 在下面 chmod 生效
         # 之前的那段时间里，任何本地用户都能连上来发指令。收紧到 077，让这个

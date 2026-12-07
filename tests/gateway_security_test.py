@@ -70,14 +70,18 @@ check("没有 shell=True", "shell=True" not in src)
 check("没有 os.system", "os.system" not in src)
 
 print()
-print("== 两个 socket 都只给 root ==")
+print("== 只收紧自己的 socket ==")
 check("bind 前收紧 umask", "os.umask(0o077)" in src)
 check("目标权限是 0600", "ROOT_ONLY_SOCKET_MODE = 0o600" in src)
-check("有统一收紧函数", "def restrict_socket" in src)
-check("收紧上游 app.sock", 'restrict_socket(upstream' in src)
-check("收紧网关 socket", 'restrict_socket(gateway' in src)
-# 后端 reload 会重建 app.sock，权限会回到二进制默认值 —— 这条最容易漏。
-check("reload 后重新收紧", src.count("restrict_socket(") >= 3, src.count("restrict_socket("))
+check("有收紧函数", "def restrict_socket" in src)
+check("收紧的是网关 socket", 'restrict_socket(gateway' in src)
+# 上游 app.sock 归后端，不能改别人的权限：只允许 describe（只读）。
+check("不 chmod 上游 socket", 'restrict_socket(upstream' not in src)
+check("不 chmod 上游 socket（reload 里也一样）",
+      'restrict_socket(self.upstream' not in src)
+check("reload 里只做只读观察", 'describe_socket(self.upstream' in src)
+check("有只读观察函数", "def describe_socket" in src)
+check("只读观察不改权限", "chmod" not in src[src.index("def describe_socket"):src.index("def peer_credential")])
 check("不再继承上游权限", "gateway.chmod(mode)" not in src)
 
 print()

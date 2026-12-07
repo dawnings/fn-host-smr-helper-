@@ -69,19 +69,25 @@
 应用**不监听任何 TCP 端口**，只用两个 Unix domain socket：
 
 ```
-usb-gateway.sock   网关，前端经飞牛 Web 层访问这里
-app.sock           上游后端，网关在应用内部代理到它
+usb-gateway.sock   本应用创建，前端经飞牛 Web 层访问这里
+app.sock           上游后端自己创建，网关在应用内部代理到它
 ```
 
-两个 socket 都以 **0600** 创建，只有 root 能连接 —— 它们前面是 dmsetup、
-mount、psql、apt 这类 root 级操作，允许非 root 连接等于本地提权。
+### 只收紧自己的那个
+
+`usb-gateway.sock` 是本应用创建的，强制 **0600**，只有 root 能连 —— 它前面
+是 dmsetup、mount、psql、apt 这类 root 级操作，允许非 root 连接等于本地提权。
 
 收紧是两道锁：
 
-1. `restrict_socket()` 把权限强制成 0600。后端 reload 会重建 app.sock，
-   `Backend.reload()` 里会再收紧一次。
-2. 每个请求读 `SO_PEERCRED`，uid 不是 0 就 403 并记审计日志。权限被误改宽时
-   这一道仍然拦得住。
+1. `restrict_socket()` 把权限 chmod 成 0600，bind 之后立刻执行；bind 之前
+   已把 umask 收到 077，所以窗口期最坏也只有 0700。
+2. 每个请求读 `SO_PEERCRED`，uid 不是 0 就 403 并记 `denied-nonroot` 审计。
+   权限万一被改宽，这一道仍然拦得住。
+
+`app.sock` 由后端自己创建，**权限归它，本应用只读不改**。启动日志里会记下
+它的实际权限；如果它是世界可写，日志会明确提示「其他用户可写，本应用不改
+它」—— 那是上游的暴露面，要收紧得在上游处理。
 
 ### 如果界面打不开
 
@@ -91,13 +97,12 @@ mount、psql、apt 这类 root 级操作，允许非 root 连接等于本地提�
 touch /usr/local/apps/@appdata/smr-manager/allow-nonroot
 ```
 
-存在这个标记文件时非 root 连接会被放行，并在日志里逐条告警。确认原因后请删掉
-它并收紧回 root-only。
+存在这个标记文件时非 root 连接会被放行，并在日志里逐条告警。确认原因后请
+删掉它。
 
-### 排查权限
+### 排查
 
 ```bash
 stat -c '%a %U:%G %n' /usr/local/apps/@appcenter/smr-manager/*.sock
-grep -E 'socket 权限|audit:|denied-nonroot' /usr/local/apps/@appdata/smr-manager/server.log
+grep -E 'socket|audit:|denied-nonroot' /usr/local/apps/@appdata/smr-manager/server.log
 ```
-
