@@ -176,6 +176,22 @@ for mode in fi.FNOS_MODES:
     check("pvs_decoy 覆盖 " + mode,
           ("'" + mode + "'") in decoy or ('"' + mode + '"') in decoy)
 
+
+# 状态表里出现的每个动作类型都必须有处理函数，否则界面上是一个点了没反应的
+# 按钮。「恢复为飞牛空间」这类新入口最容易漏接线。
+import re as _re
+_js = open('app/www/app.js', encoding='utf-8').read()
+_types = sorted(set(_re.findall(r"type: '([a-z-]+)'", _js)))
+_dispatch = _js[_js.index('async function runDiskAction'):]
+_dispatch = _dispatch[:_dispatch.index('function unmountFailure')]
+_handled = set(_re.findall(r"type === '([a-z-]+)'", _dispatch))
+_pair = _re.findall(r"\['([a-z-]+)', '([a-z-]+)'\]\.includes\(type\)", _dispatch)
+if _pair:
+    _handled |= set(_pair[0])
+_detail_like = {'detail', 'service', 'policy'}
+_missing = [t for t in _types if t not in _handled and t not in _detail_like]
+check('状态表里的动作类型都有处理函数', not _missing, _missing)
+
 print()
 print("{}/{} passed, {} failed".format(passed, passed, failed))
 sys.exit(0 if failed == 0 else 1)

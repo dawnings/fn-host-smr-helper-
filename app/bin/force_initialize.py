@@ -1658,6 +1658,54 @@ def adopt_external(var, serial):
                     serial, mode, usable[0])}
 
 
+def adopt_candidates(var):
+    """列出可以「恢复为飞牛空间」的盘：盘上有文件系统，但本应用没有记录。
+
+    重装系统后就是这个状态 —— 数据盘完好，记录全没了。界面需要知道哪些盘
+    能恢复，否则只能把所有没有记录的盘都显示成「未格式化」，用户面对一块
+    装着 12 TB 数据盘的界面只看到「格式化」按钮，那是灾难。
+
+    只读：只跑 blkid 看类型，不建映射、不挂载、不写任何东西。
+    """
+    known = volumes(var)
+    found, warnings = [], []
+    try:
+        entries = sorted(Path("/dev/disk/by-id").iterdir())
+    except OSError as error:
+        return {"candidates": [], "warnings": ["读不到 /dev/disk/by-id：{}".format(error)]}
+
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("ata-") or "-part" in name:
+            continue
+        serial = name.rsplit("_", 1)[-1]
+        if not serial or isinstance(known.get(serial), dict):
+            continue                      # 已经有记录，不属于待恢复
+        by_id = str(entry)
+        fstype = (run(["blkid", "-s", "TYPE", "-o", "value", by_id],
+                      check=False).stdout or "").strip()
+        if not fstype:
+            continue                      # 空盘，本来就是要格式化的
+        if fstype in ("LVM2_member", "linux_raid_member"):
+            warnings.append("{} 上是 {}，那是飞牛自己建的存储空间，"
+                            "请用飞牛「存储空间管理」恢复。".format(serial, fstype))
+            continue
+        mode = FNOS_BY_FSTYPE.get(fstype)
+        if not mode:
+            warnings.append("{} 上是 {}，不是飞牛空间的文件系统，"
+                            "可以在硬盘页「登记」成外置卷。".format(serial, fstype))
+            continue
+        device = str(Path(by_id).resolve())
+        if _fnos_stale_mappings(_disk_id(device)):
+            continue                      # 映射还在，该走「恢复映射」
+        fs_uuid = (run(["blkid", "-s", "UUID", "-o", "value", by_id],
+                       check=False).stdout or "").strip()
+        found.append({"serial": serial, "fstype": fstype, "mode": mode,
+                      "uuid": fs_uuid, "disk": by_id})
+
+    return {"candidates": found, "warnings": warnings}
+
+
 def adopt_fnos_space(var, serial, mode=""):
     """把盘上已经存在的文件系统重新登记成飞牛空间。
 

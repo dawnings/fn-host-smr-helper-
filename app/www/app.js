@@ -165,6 +165,11 @@
       label: '使用中', tone: 'muted',
       primary: { any: { type: 'detail', label: '查看详情' } }, actions: { any: [] }
     },
+    adoptable: {
+      label: '盘上有文件系统', tone: 'warn',
+      primary: { any: { type: 'adopt-space', label: '恢复为飞牛空间' } },
+      actions: { any: ['adopt-space', 'format'] }
+    },
     unknown: {
       label: '用途未知', tone: 'muted',
       primary: { any: { type: 'detail', label: '查看详情' } },
@@ -250,6 +255,7 @@
     unmount: '解除链接',
     activate: '恢复映射',
     release: '解除映射',
+    'adopt-space': '恢复为飞牛空间',
     service: '服务设置',
     policy: '控制器设置'
   };
@@ -286,7 +292,10 @@
     formatError: '',
     formatMode: '',
     formatTab: 'external',
-    formatRecommended: DEFAULT_FORMAT_MODE
+    formatRecommended: DEFAULT_FORMAT_MODE,
+    /* 能「恢复为飞牛空间」的盘：serial -> {mode, fstype}。重装系统后靠它认出
+       哪些盘上有文件系统却还没登记，避免把有数据的盘显示成「未格式化」。 */
+    adoptCandidates: {}
   };
 
   let ticker = null;
@@ -374,7 +383,8 @@
   async function refresh(force) {
     /* state 与 automount 必须成对读取：前者认识 dm/LVM，后者认识裸 zoned 卷。 */
     const results = await Promise.allSettled([
-      fetchState(), apiFetch('api/automount-status', { cache: 'no-store' })
+      fetchState(), apiFetch('api/automount-status', { cache: 'no-store' }),
+      apiFetch('api/adopt-candidates', { cache: 'no-store' })
     ]);
     state.loading = false;
     if (results[0].status === 'rejected') {
@@ -390,6 +400,12 @@
     state.data = next;
     if (auto) state.automount = auto;
     state.automountError = autoError;
+    if (results[2].status === 'fulfilled') {
+      const list = (results[2].value && results[2].value.candidates) || [];
+      const map = {};
+      list.forEach(item => { if (item && item.serial) map[item.serial] = item; });
+      state.adoptCandidates = map;
+    }
     if (force || current !== previous) render();
     else renderNotice();
     return next;
@@ -602,6 +618,7 @@
     }
     const family = statusFamily(status);
     const hints = {
+      adoptable: '盘上已有文件系统，但本应用没有它的记录。点「恢复为飞牛空间」可以重新登记并挂载，不会格式化，数据不受影响。',
       unmapped: '还没有可用的存储空间。格式化会清空整块盘，需要输入完整序列号。',
       ready: family === 'native'
         ? '底层映射已就绪，请到飞牛「存储空间管理」创建或挂载存储空间。'
@@ -648,6 +665,16 @@
       fileSystem: fileSystemLabel(mode), reason: ''
     };
     const finish = (key, reason) => {
+      /* 盘上有文件系统、本应用却没有记录 —— 重装系统后就是这个状态。
+         必须在映射成 unmapped/error 之前拦下来：前者会引导用户去格式化一块
+         装着数据的盘。候选信息来自 api/adopt-candidates，只读探到的。 */
+      const candidate = adoptCandidateOf(disk);
+      if (candidate && ['unmapped', 'unknown', 'error'].includes(key)) {
+        key = 'adoptable';
+        reason = '盘上已有文件系统（' + (candidate.fstype || candidate.mode) + '），' +
+          '但本应用没有它的记录。这通常是重装系统后的状态 —— 点「恢复为飞牛空间」' +
+          '可以重新登记并挂载，不会格式化，盘上数据不受影响。';
+      }
       const definition = stateDefinition(key);
       const result = Object.assign(base, {
         key: key, tone: definition.tone, label: definition.label,
@@ -1445,6 +1472,12 @@
     }
   }
 
+  /* 这块盘是不是「盘上有文件系统、但没有记录」——重装系统后的典型状态。 */
+  function adoptCandidateOf(disk) {
+    if (!disk || !disk.serial) return null;
+    return state.adoptCandidates[disk.serial] || null;
+  }
+
   function findDisk(serial) {
     const disks = state.data && Array.isArray(state.data.disks) ? state.data.disks : [];
     return disks.find(item => item.serial === serial) || null;
@@ -1455,6 +1488,7 @@
     if (!disk || isBusy()) return;
     if (type === 'format') return openFormat(disk);
     if (type === 'adopt') return adoptVolume(disk);
+    if (type === 'adopt-space') return adoptFnosSpace(disk);
     if (type === 'remount') return remountVolume(disk);
     if (type === 'repair') return runRepairMapping(disk.serial);
     if (type === 'release') return releaseMapping(disk);
@@ -1627,6 +1661,41 @@
     } catch (error) {
       endBusy();
       setNotice('登记失败：' + error.message, 'bad');
+    }
+  }
+
+  /* 重装系统后把盘上已有的文件系统恢复成飞牛空间。
+
+     后端只建映射、插 mount 行、挂载，不格式化、不写盘上数据。这里要提前说清
+     楚「新的 /vol 编号可能和重装前不一样」，那是用户唯一会感到意外的点。 */
+  async function adoptFnosSpace(disk) {
+    if (isBusy()) return;
+    const candidate = adoptCandidateOf(disk);
+    if (!candidate) return;
+    const modeLabelText = MODE_LABELS[candidate.mode] || candidate.mode;
+    const confirmed = await askConfirm({
+      title: '恢复为飞牛空间',
+      body: '这块盘上有 ' + (candidate.fstype || '未知') + ' 文件系统，会恢复成「' +
+        modeLabelText + '」。过程中只建映射、登记到飞牛、挂载，' +
+        '不会格式化，盘上数据不受影响。' +
+        '注意：分配到的 /vol 编号可能和重装前不同（挂载点变化需要重新指共享）。',
+      okLabel: '恢复',
+      danger: false
+    });
+    if (!confirmed) return;
+    beginBusy('正在恢复 ' + (disk.serial || '硬盘'));
+    try {
+      const result = await postJSON('api/format-mount', {
+        serial: disk.serial, action: 'adopt-space', mode: candidate.mode
+      });
+      endBusy();
+      await refresh(true);
+      setNotice((result && result.message) || '已恢复为飞牛空间。', 'ok',
+        '盘上数据未改动。如果挂载点和重装前不同，请检查飞牛共享指向的目录。');
+    } catch (error) {
+      endBusy();
+      setNotice('恢复失败：' + error.message, 'bad');
+      try { await refresh(true); } catch (_) { /* 保留原始错误 */ }
     }
   }
 

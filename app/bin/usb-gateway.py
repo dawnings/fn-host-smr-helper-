@@ -28,6 +28,7 @@ from force_initialize import (initialize as force_initialize,
                               mount_external as format_mount,
                               adopt_external,
                               adopt_fnos_space,
+                              adopt_candidates,
                               release_fnos_xfs as release_fnos_volume,
                               remount_volume,
                               MODE_INFO as FORMAT_MODE_INFO)
@@ -54,6 +55,9 @@ FORMAT_ROUTES = {"/api/format-options", "/app/smr-manager/api/format-options"}
 FORMAT_MOUNT_ROUTES = {"/api/format-mount", "/app/smr-manager/api/format-mount"}
 AUTOMOUNT_ROUTES = {"/api/automount-status", "/app/smr-manager/api/automount-status"}
 RECONCILE_STATUS_ROUTES = {"/api/reconcile-status", "/app/smr-manager/api/reconcile-status"}
+# 重装系统后有哪些盘可以「恢复为飞牛空间」——只读查询，不建映射不挂载。
+ADOPT_CANDIDATES_ROUTES = {"/api/adopt-candidates",
+                           "/app/smr-manager/api/adopt-candidates"}
 RECONCILE_APPLY_ROUTES = {"/api/reconcile-apply", "/app/smr-manager/api/reconcile-apply"}
 DEPS_STATUS_ROUTES = {"/api/deps-status", "/app/smr-manager/api/deps-status"}
 DEPS_INSTALL_ROUTES = {"/api/deps-install", "/app/smr-manager/api/deps-install"}
@@ -174,6 +178,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in RECONCILE_STATUS_ROUTES:
             self.reconcile_status_route(path)
+            return
+        if path in ADOPT_CANDIDATES_ROUTES:
+            self.adopt_candidates_route(path)
             return
         if path in RECONCILE_APPLY_ROUTES:
             self.reconcile_apply_route(path)
@@ -598,6 +605,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "GET":
             self.wfile.write(body)
+
+    def adopt_candidates_route(self, path):
+        """列出盘上有文件系统、但没有本应用记录的盘。
+
+        重装系统后就是这个状态：数据完好、记录全丢。页面靠它决定是否在某块
+        盘上显示「恢复为飞牛空间」，否则一块装着 12 TB 数据的盘会只显示
+        「格式化」——那是灾难性的引导。只读，不建映射、不挂载、不写文件。
+        """
+        if self.command not in {"GET", "HEAD"}:
+            self.send_error(405)
+            return
+        status = 200
+        try:
+            data = adopt_candidates(self.server.var)
+            data["ok"] = True
+        except Exception as error:
+            print("Adopt candidates failed: {!r}".format(error), flush=True)
+            status = 500
+            data = {"ok": False, "candidates": [], "warnings": [],
+                    "error": "读取可恢复硬盘失败：{}".format(error)}
+        self._send_json(status, data)
 
     def reconcile_status_route(self, path):
         """Report what volumes.json should contain, derived from the machine.
