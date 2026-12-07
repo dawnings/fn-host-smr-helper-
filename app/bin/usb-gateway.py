@@ -111,6 +111,7 @@ from zoned_status import mappings, reclaim
 from port_identify import identify, ports
 from repair_mapping import repair as repair_mapping, status as mapping_status
 import deps
+from parser_inject import patch_allowlist
 
 
 HOP_HEADERS = {
@@ -133,6 +134,9 @@ RECONCILE_STATUS_ROUTES = {"/api/reconcile-status", "/app/smr-manager/api/reconc
 # 重装系统后有哪些盘可以「恢复为飞牛空间」——只读查询，不建映射不挂载。
 ADOPT_CANDIDATES_ROUTES = {"/api/adopt-candidates",
                            "/app/smr-manager/api/adopt-candidates"}
+# 手动校准后端二进制里的 storage.hdl 适配表（设置页按钮）。
+PATCH_ALLOWLIST_ROUTES = {"/api/patch-allowlist",
+                          "/app/smr-manager/api/patch-allowlist"}
 RECONCILE_APPLY_ROUTES = {"/api/reconcile-apply", "/app/smr-manager/api/reconcile-apply"}
 DEPS_STATUS_ROUTES = {"/api/deps-status", "/app/smr-manager/api/deps-status"}
 DEPS_INSTALL_ROUTES = {"/api/deps-install", "/app/smr-manager/api/deps-install"}
@@ -331,6 +335,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ADOPT_CANDIDATES_ROUTES:
             self.adopt_candidates_route(path)
             return
+        if path in PATCH_ALLOWLIST_ROUTES:
+            self.patch_allowlist_route(path)
+            return
         if path in RECONCILE_APPLY_ROUTES:
             self.reconcile_apply_route(path)
             return
@@ -365,6 +372,74 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.backend.lock:
             self.forward()
 
+    def calibrate_allowlist(self):
+        """把后端二进制里的 storage.hdl 适配表校准到当前安装的版本。
+
+        patch_allowlist 是原地替换二进制文件（同长度、有 .bak 备份）。正在运行的
+        后端仍然映射着旧 inode，所以文件真被改过时必须重载后端才生效 —— 否则
+        association_supported 还是旧值，开关照样打不开。
+
+        返回 (ok, message, changed)。
+        """
+        binary = self.server.root / "bin" / "smr-manager"
+        try:
+            before = binary.stat().st_mtime_ns
+        except OSError:
+            before = None
+        ok, message = patch_allowlist(str(binary))
+        if not ok:
+            return False, message, False
+        try:
+            changed = binary.stat().st_mtime_ns != before
+        except OSError:
+            changed = False
+        if changed:
+            try:
+                self.server.backend.reload()
+            except (RuntimeError, OSError) as error:
+                return False, "适配表已更新，但重载后端失败：{}".format(error), True
+        return True, message, changed
+
+    def patch_allowlist_route(self, path):
+        """手动校准适配表（设置页按钮）。需要 CSRF，写操作因此要求管理员。"""
+        if self.command != "POST":
+            self.send_error(405)
+            return
+        self.audit("patch-allowlist")
+        status, data = 200, {"ok": False, "error": "校准失败。"}
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1:
+                raise ValueError("请求长度无效。")
+            length = int(lengths[0])
+            if not 0 <= length <= 1024:
+                raise ValueError("请求长度无效。")
+            if length:
+                if not isinstance(json.loads(self.rfile.read(length)), dict):
+                    raise ValueError("请求格式无效。")
+            with self.server.backend.lock:
+                state = self.backend_state(path)
+                token = state.get("csrf")
+                supplied = self.headers.get("X-CSRF-Token", "")
+                if not isinstance(token, str) or not token or not hmac.compare_digest(
+                        token.encode(), supplied.encode()):
+                    self.send_error(403)
+                    return
+                if (state.get("job") or {}).get("status") == "running":
+                    raise ValueError("有磁盘任务正在运行，请等待完成。")
+                ok, message, changed = self.calibrate_allowlist()
+                fresh = self.backend_state(path) if ok else {}
+            if not ok:
+                status, data = 409, {"ok": False, "error": message, "changed": False}
+            else:
+                data = {"ok": True, "changed": changed, "message": message,
+                        "association_supported":
+                            (fresh.get("association_supported") is not False)}
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
+                http.client.HTTPException) as error:
+            status, data = 409, {"ok": False, "error": str(error)}
+        self._send_json(status, data)
+
     def enable_association(self, path):
         if self.command != "POST":
             self.send_error(405)
@@ -383,7 +458,19 @@ class Handler(BaseHTTPRequestHandler):
                         token.encode(), supplied.encode()):
                     raise PermissionError("Invalid CSRF token")
                 if state.get("association_supported") is False:
-                    raise ValueError("当前飞牛版本不支持硬盘归属。")
+                    # 适配表过期是「不支持」最常见的原因（飞牛换了 storage.hdl）。
+                    # 开关动作本身就是校准时机：先就地校准、重载后端，再判一次。
+                    # 不做成安装/升级时的自动行为 —— 改自己的二进制应该由用户
+                    # 明确触发，要么点开关，要么点设置页的按钮。
+                    fixed, why, _changed = self.calibrate_allowlist()
+                    if fixed:
+                        state = self.backend_state(path)
+                        if state.get("association_supported") is not False:
+                            why = ""
+                    if state.get("association_supported") is False:
+                        detail = ("（校准适配表未解决：{}）".format(why) if why
+                                  else "，校准适配表后仍不可用")
+                        raise ValueError("当前飞牛版本不支持硬盘归属" + detail + "。")
                 if (state.get("job") or {}).get("status") == "running":
                     raise ValueError("有磁盘任务正在运行，请等待完成。")
                 marker = self.server.var / "association.enabled"

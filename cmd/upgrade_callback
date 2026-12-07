@@ -49,18 +49,6 @@ if echo "$OUT" | grep -q '^\[compat\]'; then
   } >>"$LOG"
 fi
 
-# 后端二进制里的 storage.hdl 适配表是编译期写死的，飞牛升级 handler 后就不再匹配，
-# 归属功能会被无声关闭。当前解析器不含构建相关偏移，这个门控只会挡住本应可用的功能，
-# 因此校准为实际哈希（同长度原地替换，有备份）。
-set +e
-PATCH_OUT=$(python3 "$ROOT/bin/parser_inject.py" --patch-allowlist 2>&1)
-patch_rc=$?
-set -e
-if [ "$patch_rc" -ne 0 ]; then
-  echo "归属适配表校准失败（安装继续）：$PATCH_OUT" >>"$LOG"
-else
-  echo "$PATCH_OUT" >>"$LOG"
-fi
 # 安装/升级后按配置同步 service：重建或移除单元，不启动、不清盘。
 set +e
 REC=$("$BIN" --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" --task reconcile-services 2>&1)

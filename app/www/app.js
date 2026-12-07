@@ -960,13 +960,23 @@
          fnos-xfs 空间永远报「没有已初始化的飞牛原生空间」，所以不再给开关，
          如实显示它已经处于启用状态。 */
       if (item.id === 'association') {
+        /* 归属靠兼容层 drop-in 生效，但后端二进制里编译了一份 storage.hdl 的
+           哈希当门控；飞牛换版本那个哈希就过期，功能被无声关掉。校准要改写本
+           应用自己的二进制，所以不做成安装时的自动行为，放在这里由用户点。 */
+        const ready = data.association_supported !== false;
+        const badge = ready
+          ? '<span class="badge ok">已启用（内置）</span>'
+          : '<span class="badge warn">需校准适配表</span>';
+        const hint = ready
+          ? '由安装时写入的兼容层 drop-in 接管，重启飞牛存储服务后一直生效，无需单独开启。'
+          : '飞牛更新过存储处理程序后，适配表会和当前版本对不上，归属功能被关闭。点「校准适配表」把本应用里的哈希更新为当前版本（会重载后端，不影响已挂载的空间）。'
         return '<div class="row">' +
           '<div class="row-info">' +
             '<div class="row-title">' + esc(item.name) + '</div>' +
-            '<div class="row-desc">由安装时写入的兼容层 drop-in 接管，重启飞牛存储服务后一直生效，无需单独开启。</div>' +
+            '<div class="row-desc">' + esc(hint) + '</div>' +
           '</div>' +
-          '<div class="row-side">' +
-            '<span class="badge ok">已启用（内置）</span>' +
+          '<div class="row-side">' + badge +
+            '<button type="button" class="btn small quiet" data-calibrate="1"' + (busy ? ' disabled' : '') + '>校准适配表</button>' +
           '</div>' +
         '</div>';
       }
@@ -1951,6 +1961,43 @@
     }
   }
 
+  /* 手动校准后端二进制里的 storage.hdl 适配表。
+
+     飞牛更新过存储处理程序后，编译在本应用二进制里的哈希就对不上了，归属功能
+     会被后端拒绝。这里改写的是本应用自己的二进制（同长度原地替换，生成 .bak
+     备份），改完网关会重载后端让它生效。不做成安装时的自动行为是有意的：
+     改自己的可执行文件应该由用户明确触发。 */
+  async function calibrateAllowlist() {
+    if (isBusy()) return;
+    const confirmed = await askConfirm({
+      title: '校准适配表',
+      body: '把本应用二进制里的 storage.hdl 适配表更新为当前飞牛版本。' +
+        '会重写本应用自己的可执行文件（同长度替换，自动生成 .bak 备份）并重载后端。' +
+        '不影响已挂载的存储空间和数据。',
+      okLabel: '校准',
+      danger: false
+    });
+    if (!confirmed) return;
+    beginBusy('正在校准适配表');
+    try {
+      const data = await postJSON('api/patch-allowlist', {});
+      endBusy();
+      await refresh(true);
+      if (data && data.changed) {
+        setNotice('适配表已更新为当前版本。', 'ok',
+          data.association_supported === false
+            ? '但后端仍报告归属不可用，请刷新页面或重启服务后再看。'
+            : '飞牛硬盘归属现在可以使用了。');
+      } else {
+        setNotice('适配表本来就匹配当前版本，无需改动。', 'ok');
+      }
+    } catch (error) {
+      endBusy();
+      setNotice('校准失败：' + error.message, 'bad');
+      try { await refresh(true); } catch (_) { /* 保留原始错误 */ }
+    }
+  }
+
   async function installToolDeps() {
     if (isBusy()) return;
     const report = state.toolDeps || {};
@@ -2631,6 +2678,7 @@
     ['[data-primary]', element => runPrimary(element.dataset.primary)],
     ['[data-detail]', element => openDisk(element.dataset.detail)],
     ['[data-service]', element => toggleService(element.dataset.service)],
+    ['[data-calibrate]', () => calibrateAllowlist()],
     ['[data-policy]', element => togglePolicy(element.dataset.controller, element.dataset.policy)],
     // 展开/收起必须在 [data-disk-row] 之前：两者元素嵌套，先命中者胜。
     ['[data-expand]', element => toggleDisk(element.dataset.expand)],
