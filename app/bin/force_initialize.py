@@ -84,80 +84,58 @@ MODE_INFO = {
     NATIVE: {
         "label": "飞牛原生空间（BTRFS）",
         "tool": "dmzadm",
-        "desc": "dm-zoned + LVM + Btrfs，格式化后到飞牛「存储空间管理」挂载。",
-        "perf": "兼容性最好，但写入要穿过 dm-zoned 的区带映射。",
-        "warning": "底层是 dm-zoned：随机区回收会写放大，大文件复制可能慢到不可用。",
+        "desc": "dm-zoned + LVM + Btrfs。",
+        "perf": "兼容性最好，但写入要穿区带映射。",
+        "warning": "随机区回收会写放大，大文件复制可能很慢。只建议给已有旧卷用。",
     },
     BTRFS_ZONED: {
         "label": "Btrfs（zoned）",
         "tool": "mkfs.btrfs",
-        "desc": "裸盘直接 mkfs.btrfs（-d single -m single），挂到 /vol00。",
+        "desc": "裸盘 mkfs.btrfs，挂到 /vol00。",
         "perf": "顺序写接近盘速，随机写受区带顺序限制。",
-        "warning": "反复增删后空间无法回收：实测盘 65% 填充即 ENOSPC 死锁。",
+        "warning": "反复增删后空间无法回收，填到约 65% 再删会 ENOSPC 死锁。",
     },
     ZONEFS: {
         "label": "zonefs",
         "tool": "mkzonefs",
-        "desc": "裸盘直接 mkzonefs，每个区带是一个只能追加写的文件。",
-        "perf": "最接近裸盘顺序写，开销最小。",
-        "warning": "不能删除文件（EPERM）；掉线会 remount-ro。只适合写一次、读很多的归档。",
+        "desc": "每个区带是一个只能追加写的文件。",
+        "perf": "开销最小，最接近裸盘顺序写。",
+        "warning": "不能删文件（EPERM），可用容量只有 128.7 GiB。只适合归档。",
     },
     XFS_ZONED: {
         "label": "XFS（zoned）",
         "tool": "mkfs.xfs",
-        "desc": "裸盘 mkfs.xfs：元数据在 conventional 区带，数据在 sequential 区带。",
-        "perf": "实测顺序写 234 MiB/s、写放大 1.00x、删 40 GiB 空间 100% 回收。",
+        "desc": "裸盘 mkfs.xfs，挂到 /vol00。",
+        "perf": "顺序写 234 MiB/s，写放大 1.00x，删除完全回收。",
         "warning": None,
     },
     F2FS_ZONED: {
         "label": "F2FS（zoned）",
         "tool": "mkfs.f2fs",
-        "desc": "裸盘 mkfs.f2fs -m：Flash-Friendly 文件系统以 LFS 模式跑在区带上，"
-                "垃圾回收由 f2fs 自己管理。",
-        "perf": "同盘实测：顺序写 204 MiB/s（XFS 171）、2000 小文件 0.2 s（XFS 0.7）；"
-                "但 O_DIRECT 写 161 MiB/s、读 209 MiB/s 略低于 XFS，且预占约 190 GB。",
-        "warning": "预占约 1.3% 容量做 GC 保留；飞牛不认 f2fs，只能挂 /vol00 当外置卷；"
-                   "长期增删后的回收行为没有 XFS 那么可预期。",
+        "desc": "裸盘 mkfs.f2fs，LFS 模式。",
+        "perf": "写 204 MiB/s，2000 个小文件 0.2 秒（XFS 0.7 秒）。",
+        "warning": "预占约 190 GB；O_DIRECT 写和读略低于 XFS。",
     },
     FNOS_XFS: {
         "label": "飞牛原生空间（XFS）",
         "tool": "mkfs.xfs",
-        "desc": "建一层 dm-linear 并登记到飞牛，格式化成 XFS：在飞牛「存储空间管理」"
-                "里显示为 /vol<N>，硬盘页也会把这块盘认作该空间的成员盘，"
-                "不再是「未使用」。",
-        "perf": "与裸盘 XFS 相同（dm-linear 实测零开销）：顺序写 233-236 MiB/s、"
-                "读 237 MiB/s、写放大 1.00x。",
-        "warning": "建不了团队空间、也用不了容量限额：这两项都调用飞牛的限额函数，"
-                   "而它只认 btrfs 和 ext4，XFS 上直接失败（已实测）。普通用户目录、"
-                   "共享和权限位都正常。开机需要本应用重建映射；飞牛侧的 scrub、"
-                   "快照对 XFS 不适用，点了会报错。切勿点飞牛的「尝试修复」——它会执行"
-                   " LVM/mdadm 命令，而这里的 XFS 直接建在裸盘上，那些命令会破坏文件系统。",
+        "desc": "dm-linear + XFS，在飞牛里显示为 /vol<N>，硬盘页认成员盘。",
+        "perf": "顺序写 234 MiB/s，写放大 1.00x，删除完全回收。新盘首选。",
+        "warning": "建不了团队空间，也设不了容量限额。",
     },
     FNOS_F2FS: {
         "label": "飞牛原生空间（F2FS）",
         "tool": "mkfs.f2fs",
-        "desc": "建一层 dm-linear 并登记到飞牛，格式化成 F2FS（LFS 模式）："
-                "同样显示在飞牛「存储空间管理」里，硬盘页也认成员盘。",
-        "perf": "外置卷实测：顺序写 204 MiB/s（XFS 171）、2000 小文件 0.2 s（XFS 0.7s）；"
-                "O_DIRECT 写 161、读 209 略低于 XFS。",
-        "warning": "同样建不了团队空间、用不了容量限额（飞牛的限额函数只认 btrfs "
-                   "和 ext4）。另外比 XFS 多两个代价：预占约 1.3% 容量做 GC"
-                   "（14T 盘约 190 GB），飞牛会把它算成已用；长期反复增删后的回收"
-                   "行为不如 XFS 可预期。同样切勿点飞牛的「尝试修复」。",
+        "desc": "dm-linear + F2FS，在飞牛里显示为 /vol<N>。",
+        "perf": "写 204 MiB/s，小文件比 XFS 快 3.5 倍。",
+        "warning": "建不了团队空间，也设不了容量限额；预占约 190 GB。",
     },
     FNOS_BTRFS: {
         "label": "飞牛原生空间（BTRFS 区带）",
         "tool": "mkfs.btrfs",
-        "desc": "建一层 dm-linear 并登记到飞牛，直接把 btrfs 建在区带上。"
-                "btrfs 是飞牛的原生文件系统，所以这条路不需要任何文件系统兼容层："
-                "飞牛用自己那套挂载流程就能识别，权限（trimacl）和配额（qgroups）"
-                "都走内核原生路径。团队空间已在真机验证可以正常创建。",
-        "perf": "与裸盘 btrfs（zoned）相同：Btrfs 在区带上顺序写接近盘速，"
-                "但随机写要等区带回收。",
-        "warning": "唯一要记住的风险是删除回收：区带 btrfs 反复增删后空间无法回收，"
-                   "实测填充到约 65% 就可能进入 ENOSPC 死锁，删不掉东西只能重格式化。"
-                   "适合「只写不删」的归档；会大量删除的影视库请选「飞牛空间（BTRFS）」"
-                   "（dm-zoned 老结构，删除正常但写入慢）。同样切勿点飞牛的「尝试修复」。",
+        "desc": "dm-linear + btrfs 建在区带上，在飞牛里显示为 /vol<N>。",
+        "perf": "写入接近盘速，支持团队空间和容量限额。",
+        "warning": "填到约 65% 后再删会 ENOSPC 死锁，只适合只写不删的归档。",
     },
 }
 
