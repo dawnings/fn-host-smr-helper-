@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.2.1';
+  const PACKAGE_VERSION = '0.2.2';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -234,9 +234,9 @@
     },
     {
       id: 'fnos-btrfs', label: '飞牛原生空间（BTRFS 区带）',
-      desc: '建一层 dm-linear 并登记到飞牛，直接把 btrfs 建在区带上。btrfs 是飞牛的原生文件系统，这条路不需要任何兼容层：权限（trimacl）和配额（qgroups）都走内核原生路径，是唯一能让飞牛配额真正生效的 SMR 空间。',
+      desc: '建一层 dm-linear 并登记到飞牛，直接把 btrfs 建在区带上。btrfs 是飞牛的原生文件系统，这条路不需要任何兼容层：权限（trimacl）和配额（qgroups）都走内核原生路径。团队空间已在真机验证可以正常创建。',
       perf: '与裸盘 btrfs（zoned）相同：顺序写接近盘速，随机写要等区带回收。',
-      warning: 'btrfs 区带模式有已知的删除回收问题：反复增删后空间无法回收，实测填充到约 65% 就可能进入 ENOSPC 死锁，删不掉东西只能重格式化。适合「只写不删」的归档，不适合会反复替换的影视库。同样切勿点飞牛的「尝试修复」。',
+      warning: '唯一要记住的风险是删除回收：区带 btrfs 反复增删后空间无法回收，实测填充到约 65% 就可能进入 ENOSPC 死锁，删不掉东西只能重格式化。适合「只写不删」的归档；会大量删除的影视库请选「飞牛空间（BTRFS）」（dm-zoned 老结构，删除正常但写入慢）。同样切勿点飞牛的「尝试修复」。',
       available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。'
     }
   ];
