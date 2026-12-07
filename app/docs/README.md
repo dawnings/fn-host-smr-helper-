@@ -62,3 +62,42 @@
 原生初始化受飞牛组件版本门控：storage.hdl 哈希不在适配表内时，原生按钮禁用并提示。卸载撤销自身服务与启动单元，保留磁盘数据与当前映射。
 
 硬盘页显示的存储空间与成员盘信息由 `compat/smr-parser.so` 补全，它通过 `trim_main` 的 `LD_PRELOAD` 注入；安装与升级自动注入，卸载自动撤销。飞牛升级后若该信息消失，多为 storage.hdl 哈希变化导致门控拒绝注入，可查看安装日志中解析器相关提示。
+
+
+## socket 暴露面
+
+应用**不监听任何 TCP 端口**，只用两个 Unix domain socket：
+
+```
+usb-gateway.sock   网关，前端经飞牛 Web 层访问这里
+app.sock           上游后端，网关在应用内部代理到它
+```
+
+两个 socket 都以 **0600** 创建，只有 root 能连接 —— 它们前面是 dmsetup、
+mount、psql、apt 这类 root 级操作，允许非 root 连接等于本地提权。
+
+收紧是两道锁：
+
+1. `restrict_socket()` 把权限强制成 0600。后端 reload 会重建 app.sock，
+   `Backend.reload()` 里会再收紧一次。
+2. 每个请求读 `SO_PEERCRED`，uid 不是 0 就 403 并记审计日志。权限被误改宽时
+   这一道仍然拦得住。
+
+### 如果界面打不开
+
+说明飞牛 Web 层不是以 root 连接网关。临时恢复：
+
+```bash
+touch /usr/local/apps/@appdata/smr-manager/allow-nonroot
+```
+
+存在这个标记文件时非 root 连接会被放行，并在日志里逐条告警。确认原因后请删掉
+它并收紧回 root-only。
+
+### 排查权限
+
+```bash
+stat -c '%a %U:%G %n' /usr/local/apps/@appcenter/smr-manager/*.sock
+grep -E 'socket 权限|audit:|denied-nonroot' /usr/local/apps/@appdata/smr-manager/server.log
+```
+

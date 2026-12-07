@@ -23,6 +23,22 @@ from urllib.parse import urlsplit
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 
 
+# 这两个 socket 前面是 root 级操作（dmsetup、mount、psql、apt），只允许 root
+# 连接。权限和请求层两道都做：权限被误改时，SO_PEERCRED 那一道还能拦住。
+ROOT_ONLY_SOCKET_MODE = 0o600
+
+
+def restrict_socket(path, label):
+    """Make a socket root-only and say what actually happened."""
+    try:
+        path.chmod(ROOT_ONLY_SOCKET_MODE)
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError as error:
+        print("无法收紧 {} 的权限：{}".format(label, error), flush=True)
+        return
+    print("{} {} 权限 {:04o}".format(label, path, mode), flush=True)
+
+
 def peer_credential(sock):
     """Return (uid, gid, pid) of the process on the other end, or None."""
     try:
@@ -176,6 +192,30 @@ class Handler(BaseHTTPRequestHandler):
         print("audit: action={} uid={} gid={} pid={} {}".format(
             action, uid, gid, pid, detail), flush=True)
 
+    def peer_allowed(self):
+        """Only root may drive this socket.
+
+        The socket fronts dmsetup/mount/psql/apt as root, so an unprivileged
+        caller would be a local privilege escalation.  The file mode already
+        says 0600; this is the second lock for the case where something widens
+        it later.  If the platform cannot report peer credentials, fall back to
+        the file mode alone rather than locking the UI out.
+        """
+        if self.peer is None:
+            return True
+        uid = self.peer[0]
+        if uid == 0:
+            return True
+        # 逃生阀：飞牛 Web 层如果不是以 root 连接，管理员可以在应用数据目录
+        # 里放一个 allow-nonroot 标记文件，避免整个界面被锁死。
+        if (self.server.var / "allow-nonroot").exists():
+            print("警告：{} 以 uid={} 连接到 root-only socket，因存在"
+                  " allow-nonroot 标记而放行。".format(self.address_string(), uid),
+                  flush=True)
+            return True
+        self.audit("denied-nonroot", "uid={}".format(uid))
+        return False
+
     def do_GET(self):
         self.dispatch()
 
@@ -186,6 +226,9 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch()
 
     def dispatch(self):
+        if not self.peer_allowed():
+            self.send_error(403, "This socket is root only")
+            return
         path = urlsplit(self.path).path
         if path in ASSOCIATION_ROUTES:
             self.enable_association(path)
@@ -1133,6 +1176,9 @@ class Backend:
         self.upstream.unlink(missing_ok=True)
         if not self.start():
             raise RuntimeError("Application is stopping")
+        # 后端重启会重建 app.sock，权限回到二进制自己的默认值。这里必须再收紧
+        # 一次，否则「重载一次就把 0666 带回来」——三处调用点都靠这一行兜住。
+        restrict_socket(self.upstream, "backend socket (reload)")
 
     def running(self):
         with self.lock:
@@ -1179,6 +1225,10 @@ def main():
     try:
         if not backend.start():
             return
+        # 两个 socket 都只给 root。上游 app.sock 是后端二进制建的，它如果把权限
+        # 设成 0666，本机任何用户都能绕开网关直接连上游发指令 —— 网关这边做得再
+        # 严也没用，所以必须一并收紧。
+        restrict_socket(upstream, "backend socket")
         # Unix socket 的初始权限来自 umask。默认 022 得到 0755（别人没有写位，
         # 连不上）；但若进程 umask 是 0，socket 会先是 0777 —— 在下面 chmod 生效
         # 之前的那段时间里，任何本地用户都能连上来发指令。收紧到 077，让这个
@@ -1186,17 +1236,7 @@ def main():
         os.umask(0o077)
         with Gateway(gateway, upstream, args.sysfs, args.root, args.var, backend) as server:
             try:
-                # 跟随上游 socket 的权限：能连上 app.sock 的一方也应该能连到这里，
-                # 前端由飞牛 Web 层代理，它需要的正是上游给出的那一份权限。
-                mode = stat.S_IMODE(upstream.stat().st_mode)
-                gateway.chmod(mode)
-                if mode & 0o007:
-                    print("警告：{} 权限是 {:04o}，任何本地用户都能连接并执行磁盘操作。"
-                          "请确认上游 app.sock 是否真的需要这么宽。"
-                          .format(gateway, mode), flush=True)
-                else:
-                    print("gateway socket {} 权限 {:04o}（其他用户不可写）。"
-                          .format(gateway, mode), flush=True)
+                restrict_socket(gateway, "gateway socket")
                 if not stopping and os.environ.get("SMR_SKIP_STARTUP_IDENTIFY") != "1":
                     queue_startup_identify(command)
                 server.timeout = 0.25
