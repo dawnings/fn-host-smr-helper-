@@ -32,12 +32,15 @@ fi
 # 实际后果并没有那么严重：应用主体、识别、挂载、掉盘追踪都能工作，缺的只是
 # 一部分格式化能力，而这些在设置页的「环境自检」里能看清、也能一键补齐。
 # 所以改成：记录警告，安装继续。
-if ! "$DEPS" "$LOG"; then
-  {
-    echo "警告：部分系统依赖自动安装失败，安装继续。"
-    echo "应用可以正常识别、挂载和追踪硬盘；缺失的格式化工具可在应用内「设置 → 环境自检」里查看并一键补齐。"
-    echo "若一键补齐也失败，请检查本机的软件源是否可访问。"
-  } >>"$LOG"
+# 安装流程不做 apt / 源码编译：前者在软件源不可达或 apt 被占用时会把安装卡在
+# 同一个进度点很久，后者上限 900 秒。缺什么在设置页看，需要时由用户点
+# 「一键补齐依赖」。自动化环境可以设置 SMR_INSTALL_PROVISION_DEPS=1 恢复。
+if [ "${SMR_INSTALL_PROVISION_DEPS:-0}" = "1" ]; then
+  if ! "$DEPS" "$LOG"; then
+    echo "警告：部分系统依赖自动安装失败，安装继续。" >>"$LOG"
+  fi
+else
+  echo "已跳过系统依赖自动安装（安装流程只做检查）；缺失项可在应用内「设置 → 环境自检」一键补齐。" >>"$LOG"
 fi
 
 set +e
@@ -95,7 +98,12 @@ fi
 # 失败只记日志，绝不中止 FPK 安装。
 set +e
 if [ -f "$ROOT/bin/deps.py" ]; then
-  DEPS_OUT=$(python3 "$ROOT/bin/deps.py" --install --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" 2>&1)
+  if [ "${SMR_INSTALL_PROVISION_DEPS:-0}" = "1" ]; then
+    DEPS_OUT=$(python3 "$ROOT/bin/deps.py" --install --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" 2>&1)
+  else
+    # 只检查：不联网、不源码编译。
+    DEPS_OUT=$(python3 "$ROOT/bin/deps.py" --status --no-apt --no-build --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" 2>&1)
+  fi
   deps_rc=$?
 else
   DEPS_OUT="安装包内缺少 bin/deps.py"

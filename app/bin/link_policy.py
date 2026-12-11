@@ -52,8 +52,10 @@ SYSFS = Path("/sys")
 UNIT = Path("/etc/systemd/system/smr-manager-alpm.service")
 UNIT_NAME = "smr-manager-alpm"
 MODULE = "smr_policy"
-SPEED_CHOICES = (1500, 3000, 6000)
+SPEED_CHOICES = (1500, 3000, 6000)   # 仅用于界面下拉的预设，不再作为校验白名单
 SPEED_TEXT = {1500: "1.5 Gbps", 3000: "3.0 Gbps", 6000: "6.0 Gbps"}
+SPEED_MIN_MBPS = 100
+SPEED_MAX_MBPS = 100000
 ALPM_MODES = {"off": "max_performance", "on": "med_power_with_dipm"}
 SPEED_HEADER = "# 链路速率上限：控制器完整身份 + Mbit/s (1500/3000/6000)"
 
@@ -107,7 +109,9 @@ def _spd_number(text):
         mbps = int(round(float(match.group(1)) * 1000))
     except (TypeError, ValueError):
         return None
-    return mbps if mbps in SPEED_CHOICES else None
+    # 硬件报什么就认什么：除了 1.5/3.0/6.0 Gbps，桥接与外置控制器还会报
+    # 1.2 Gbps 之类的速率，按白名单过滤只会把「已限速」显示成「未知」。
+    return mbps if mbps > 0 else None
 
 
 def parse_speed(value):
@@ -116,15 +120,19 @@ def parse_speed(value):
     A non-integer argument is what once left the module unloaded, so every path
     funnels through this function before anything is written.
     """
-    number = None
     if isinstance(value, bool):
-        number = None
-    elif isinstance(value, int):
+        raise PolicyError("速率上限必须是整数（Mbit/s）。")
+    if isinstance(value, int):
         number = value
     elif isinstance(value, str) and value.strip().isdigit():
         number = int(value.strip())
-    if number is None or number not in SPEED_CHOICES:
-        raise PolicyError("速率上限只能是 1500、3000 或 6000（Mbit/s）。")
+    else:
+        raise PolicyError("速率上限必须是整数（Mbit/s）。")
+    # 只挡「不是整数」，不限定具体档位：模块在 >= 6000 时本来就不做限制，
+    # 而硬件可能存在 1200 这类非标速率。
+    if not SPEED_MIN_MBPS <= number <= SPEED_MAX_MBPS:
+        raise PolicyError("速率上限需在 {}–{} 之间（Mbit/s）。".format(
+            SPEED_MIN_MBPS, SPEED_MAX_MBPS))
     return number
 
 

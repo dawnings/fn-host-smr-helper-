@@ -14,9 +14,11 @@
 
 ## 依赖
 
-依赖分两步：`install_callback` / `upgrade_callback`（应用文件已就位）先执行随包脚本 `app/bin/install-deps`，用 `apt-get` 非交互安装能由软件包提供的依赖；随后由应用内同一份检查（后端命令白名单 + 只读探测）决定能否继续。`install_init` / `upgrade_init` 在解包之前运行，不安装任何软件包。运行期（含内核升级之后）应用不会自行安装软件，只报告缺失项。
+依赖分两步：`install_callback` / `upgrade_callback`（应用文件已就位）先做**只读检查**（`app/bin/deps.py --status --no-apt --no-build`），缺什么写进安装日志；随后由应用内同一份检查（后端命令白名单 + 只读探测）决定能否继续。
 
-**hard（缺任一项拒绝安装/升级，appcenter 回滚）：**（其中可由软件包提供的 `lvm2` / `btrfs-progs` / `util-linux` / `kmod` 会由 `install-deps` 先自动安装，安装失败同样视为 hard 失败）
+安装流程**不再自动执行 apt 或源码编译**：那两步在网络不通或需要编译时会把安装卡在同一个进度点上十几分钟。需要恢复原来的自动补齐行为（例如自动化装机），在安装时设置环境变量 `SMR_INSTALL_PROVISION_DEPS=1`。缺失的格式化工具由用户在「设置 → 环境自检 → 一键补齐依赖」补齐，或按文末「命令行补齐依赖」手工处理。`install_init` / `upgrade_init` 在解包之前运行，不安装任何软件包。运行期（含内核升级之后）应用不会自行安装软件，只报告缺失项。
+
+**hard（缺任一项拒绝安装/升级，appcenter 回滚）：**（`lvm2` / `btrfs-progs` / `util-linux` / `kmod` 缺失不会中止安装，但会在安装日志和「环境自检」里标出；可在应用内一键补齐，或按文末命令行补齐）
 - 架构与包一致（x86 包要求 `uname -m` = x86_64）
 - 系统命令：lsblk、blkid、wipefs、dmesg、dmsetup、udevadm、systemctl、modprobe、insmod、rmmod、modinfo、mkfs.btrfs、mount、umount、findmnt、sha256sum、LVM（pvcreate/vgcreate/lvcreate/vgchange/lvs/pvs）
 - 随包 dmzadm 可执行且 `ldd` 动态库全部可解析
@@ -30,14 +32,14 @@
 
 **表现：**
 - hard 缺失：安装/升级失败，安装日志（TRIM_TEMP_LOGFILE）逐项列出缺什么、为什么需要、建议安装方式；不会留下半安装状态。
-- 仅 compat 缺失：`install-deps` 会尝试安装 `gcc`（或 `gcc-12`）、`make` 和 `linux-headers-$(uname -r)`；安装/升级回调里还会再跑一次 `deps.py --install` 补齐 `gcc`/`make`/`binutils`。若仍缺失，安装成功但兼容识别与控制器策略不可用，安装日志和「设置 → 环境自检」会提示「兼容层降级」并给出补齐入口；`parser_inject.py` / `mountshim_inject.py` 打印的是「缺少 gcc/cc，无法编译兼容层…」，不是 subprocess 原始报错。补齐依赖后可在设置页「一键补齐依赖」重试。
+- 仅 compat 缺失：安装期只做检查，不再自动装 `gcc`/`make`/`binutils`；需要时在设置页「一键补齐依赖」，或按文末命令行补齐。若仍缺失，安装成功但兼容识别与控制器策略不可用，安装日志和「设置 → 环境自检」会提示「兼容层降级」并给出补齐入口；`parser_inject.py` / `mountshim_inject.py` 打印的是「缺少 gcc/cc，无法编译兼容层…」，不是 subprocess 原始报错。补齐依赖后可在设置页「一键补齐依赖」重试。
 - 安装/升级是唯一会自动安装软件包的时机；运行期与内核升级之后不安装任何软件包，界面只报告缺失项，需用户补齐匹配当前内核的 headers。
 - 内核升级后缺新内核头文件：daemon 启动时重新检查，界面直接显示该缺失。
 - 若系统软件源没有当前内核匹配的 headers，需先从飞牛对应软件源安装该版本头文件；脚本不会替换内核或安装不匹配的 headers。
 
 **安装/卸载钩子时序**（install/upgrade/uninstall 钩子自 0.1.19 起未改动；0.1.19 于 2026-10-29 在真机实测，0.1.20 依据脚本文本复核）：
 - `install_init` 在应用文件解包**之前**执行（此时 TRIM_APPDEST 不存在），当前实现只 `exit 0`：不安装依赖、不调用包内任何程序。
-- `install_callback` 在应用文件就位**之后**执行：校验 Python ≥ 3.8 → 校验包内 `bin/smr-manager`、`bin/install-deps` 存在 → 执行 `install-deps` 自动装包 → 后端 `--check-deps` 复核 → 按配置同步 systemd 单元（不启动、不清盘）。hard 失败会让 appcenter 中止安装并回滚（实测应用目录被删除、appcenter 列表无残留）。
+- `install_callback` 在应用文件就位**之后**执行：校验 Python ≥ 3.8 → 校验包内 `bin/smr-manager`、`bin/install-deps` 存在 → `deps.py --status` 只读检查缺什么 → 后端 `--check-deps` 复核（安装期不跑 apt、不编译源码；自动化装机可设 `SMR_INSTALL_PROVISION_DEPS=1` 恢复自动补齐） → 按配置同步 systemd 单元（不启动、不清盘）。hard 失败会让 appcenter 中止安装并回滚（实测应用目录被删除、appcenter 列表无残留）。
 - `upgrade_init` 在文件替换前执行，只写日志说明检查已交给 callback；依赖安装与复核在 `upgrade_callback`（新文件就位后）执行，逻辑与 `install_callback` 相同。
 - `uninstall_init` 在删除应用文件**之前**执行，调用后端 `--task unregister`，撤销 identify/mapping 单元、飞牛归属 drop-in 与内核侧钩子；盘上映射与文件系统保留。
 - `uninstall_callback` 在卸载后只清理 `TRIM_PKGVAR`（且仅当路径等于 `/usr/local/apps/@appdata/com-dawnings-hm-smr-helper`），不影响盘上数据。
@@ -48,6 +50,94 @@
 - `bin/initramfs-hook`（安装到 `/etc/initramfs-tools/hooks/smr-manager`）：仅当 `/etc/smr-manager/controllers` 存在、且 `/lib/modules/$version` 下确实有 `smr_policy` 模块时才把配置与该模块打进 initramfs；`$version` 是本次生成 initramfs 的内核，可能不是运行内核。模块缺失只告警并跳过，绝不跨内核取模块，也不会让 `update-initramfs` 失败。
 - `bin/initramfs-policy`（安装到 `/etc/initramfs-tools/scripts/init-top/00-smr-manager`）：早启动读取 `controllers`，只有 PCI 身份（vendor/device/subsystem 及 root port、槽位路径）与记录完全一致时才向 `smr_policy` 下发 `ncq=` / `dma32=`，避免 PCI 地址重编号后误伤其他控制器；模块未构建或加载失败只提示并回落到系统默认。
 - `bin/kernel-postinst`（安装到 `/etc/kernel/postinst.d/smr-manager`，排序早于 `zz-update-initramfs`）：内核安装后重建 `smr_policy`，校验 vermagic 一致才安装并 `depmod` + 刷新 initramfs。headers、编译器或源码缺失、构建失败、vermagic 不符，都会写 stderr 与 `/var/log/smr-manager/kernel-postinst.log` 并 `exit 0`，不会让内核包配置失败，也不再静默跳过。
+
+## 命令行补齐依赖
+
+界面上的「设置 → 环境自检 → 一键补齐依赖」和下面这些命令走的是同一个函数（`app/bin/deps.py`）。没有界面、或者界面报错难以定位时，直接用它。
+
+```bash
+APP=/usr/local/apps/@appcenter/com-dawnings-hm-smr-helper
+VAR=/usr/local/apps/@appdata/com-dawnings-hm-smr-helper
+```
+
+**只体检，不改任何东西**
+
+```bash
+python3 "$APP/bin/deps.py" --status --no-apt --no-build --root "$APP" --var "$VAR"
+```
+
+**补齐（等同界面按钮）**
+
+```bash
+python3 "$APP/bin/deps.py" --install --root "$APP" --var "$VAR"
+```
+
+**拆开跑，定位是 apt 还是编译的问题**
+
+```bash
+# 只走 apt，不编译
+python3 "$APP/bin/deps.py" --install --no-build --root "$APP" --var "$VAR"
+
+# 只源码编译，编译上限放宽到 30 分钟
+python3 "$APP/bin/deps.py" --install --no-apt --build-timeout 1800 --root "$APP" --var "$VAR"
+
+# 结构化结果
+python3 "$APP/bin/deps.py" --install --json --root "$APP" --var "$VAR" | python3 -m json.tool
+```
+
+`--install` 始终返回 0：补齐失败只写进报告，不会让安装流程失败。
+
+**手工装系统依赖**
+
+```bash
+apt-get update
+apt-get install -y lvm2 btrfs-progs util-linux kmod
+apt-get install -y gettext uuid-dev libblkid-dev liburcu-dev zlib1g-dev \
+                   libedit-dev pkg-config autoconf automake libtool
+```
+
+**手工编译 xfsprogs（bookworm 只有 6.1，需要 ≥ 6.15）**
+
+```bash
+cd /tmp
+curl -LO https://cdn.kernel.org/pub/linux/utils/fs/xfs/xfsprogs/xfsprogs-6.15.0.tar.xz
+tar xf xfsprogs-6.15.0.tar.xz && cd xfsprogs-6.15.0
+./configure --prefix=/usr && make -j2 && make install
+mkfs.xfs -V
+```
+
+没有 gettext 时 `configure` 会因缺 `msgfmt` 直接 FATAL。`msgfmt` 只用于生成翻译，二进制用不到，可以放个空壳绕过：
+
+```bash
+mkdir -p /tmp/shim
+printf '#!/bin/sh\nout=\nfor a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done\n[ -n "$out" ] && : > "$out"\nexit 0\n' > /tmp/shim/msgfmt
+chmod +x /tmp/shim/msgfmt
+PATH=/tmp/shim:$PATH ./configure --prefix=/usr
+```
+
+**手工编译 zonefs-tools（autotools 工程，必须先 autogen）**
+
+```bash
+cd /tmp
+curl -LO https://deb.debian.org/debian/pool/main/z/zonefs-tools/zonefs-tools_1.6.0.orig.tar.gz
+tar xf zonefs-tools_1.6.0.orig.tar.gz && cd zonefs-tools-1.6.0
+./autogen.sh && ./configure --prefix=/usr && make && make install
+mkzonefs --version
+```
+
+**确认结果**
+
+```bash
+mkfs.xfs -V ; mkfs.btrfs --version ; mkzonefs --version
+```
+
+**看日志**
+
+```bash
+tail -50 "$VAR/server.log"              # 网关日志 + 每条执行的命令与退出码
+cat "$VAR/deps-install.json"            # 最后一次补齐的逐项结果
+cat "$VAR/deps-install.progress.json"   # 卡住时的当前步骤（实时刷新）
+```
 
 ## 已知风险：兼容识别的盘在运行中掉线
 

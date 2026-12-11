@@ -1043,17 +1043,17 @@
      要等下一次链路复位才生效。 */
   function speedLabel(mbps) {
     const value = Number(mbps);
-    if (value === 1500) return '1.5 Gbps';
-    if (value === 3000) return '3.0 Gbps';
+    if (!Number.isFinite(value) || value <= 0) return '未设置';
     if (value >= 6000) return '不限速（6000）';
-    return '未设置';
+    // 硬件和模块都接受任意 Mbit/s，不再按三个档位归类显示。
+    return (value / 1000).toFixed(1) + ' Gbps';
   }
 
   function linkConfigured() {
     const link = state.link || {};
     const speed = Number(link.speed_mbps);
     return {
-      speed: [1500, 3000, 6000].includes(speed) ? speed : 6000,
+      speed: Number.isFinite(speed) && speed > 0 ? speed : 6000,
       alpm: link.alpm === 'on' ? 'on' : 'off'
     };
   }
@@ -1445,7 +1445,9 @@
 
   function setLinkSpeed(value) {
     const speed = Number(value);
-    if (![1500, 3000, 6000].includes(speed)) return;
+    // 只挡非数字，档位不设限：内核模块在 >= 6000 时不限制，硬件也可能有
+    // 1200 这类非标速率。
+    if (!Number.isFinite(speed) || speed <= 0) return;
     const draft = linkDraft();
     state.linkDraft = { speed: speed, alpm: draft.alpm };
     render();
@@ -2003,6 +2005,77 @@
     }
   }
 
+  /* 把补齐报告里的失败原因摊开：每一项带 action/steps，steps 里有 apt 或编译的
+     具体报错。以前只读一个不存在的 data.failed，界面永远显示「完成」。 */
+  function depsFailureLines(data) {
+    const results = (data && data.results) || [];
+    const lines = [];
+    results.forEach(function (item) {
+      if (item.action !== 'failed' && item.action !== 'skipped') return;
+      const badStep = (item.steps || []).filter(function (step) {
+        return step.result && step.result !== 'ok';
+      }).slice(-1)[0];
+      const detail = badStep
+        ? (badStep.step + '：' + (badStep.detail || ''))
+        : (item.message || '');
+      lines.push((item.label || item.name) + (detail ? ' — ' + detail : ''));
+    });
+    return lines;
+  }
+
+  /* ---- 补齐依赖的实时终端：命令先出现，输出后追加 ---- */
+  let depsLogOffset = 0;
+  let depsLogTimer = null;
+
+  function depsConsoleParts() {
+    return {
+      dialog: $('#deps-console'),
+      log: $('#deps-console-log'),
+      state: $('#deps-console-state'),
+      close: $('#deps-console-close')
+    };
+  }
+
+  async function pollDepsLog() {
+    const parts = depsConsoleParts();
+    if (!parts.log) return;
+    try {
+      const data = await apiFetch('api/deps-log?offset=' + depsLogOffset, { cache: 'no-store' });
+      if (data && typeof data.offset === 'number') depsLogOffset = data.offset;
+      if (data && data.text) {
+        /* 只有本来就停在底部时才跟着滚，避免用户往上翻时被拽回去。 */
+        const stick = parts.log.scrollTop + parts.log.clientHeight >= parts.log.scrollHeight - 30;
+        parts.log.textContent += data.text;
+        if (stick) parts.log.scrollTop = parts.log.scrollHeight;
+      }
+    } catch (_) {
+      /* 读不到就等下一轮，不影响主请求 */
+    }
+  }
+
+  function startDepsConsole() {
+    const parts = depsConsoleParts();
+    depsLogOffset = 0;
+    if (parts.log) parts.log.textContent = '';
+    if (parts.state) parts.state.textContent = '开始执行：命令会在执行前出现，输出实时追加。';
+    if (parts.close) parts.close.disabled = true;
+    if (parts.dialog && !parts.dialog.open) parts.dialog.showModal();
+    if (depsLogTimer) clearInterval(depsLogTimer);
+    depsLogTimer = setInterval(pollDepsLog, 700);
+    pollDepsLog();
+  }
+
+  async function stopDepsConsole(summary) {
+    if (depsLogTimer) {
+      clearInterval(depsLogTimer);
+      depsLogTimer = null;
+    }
+    await pollDepsLog();
+    const parts = depsConsoleParts();
+    if (parts.state) parts.state.textContent = summary || '完成。';
+    if (parts.close) parts.close.disabled = false;
+  }
+
   async function installToolDeps() {
     if (isBusy()) return;
     const report = state.toolDeps || {};
@@ -2016,30 +2089,26 @@
       danger: false
     });
     if (!confirmed) return;
-    const progress = $('#deps-progress');
-    if (progress) {
-      progress.hidden = false;
-      progress.className = 'deps-progress busy';
-      progress.textContent = '正在补齐依赖，最长约 15 分钟，请不要关闭页面。';
-    }
     const btn = $('#deps-install-btn');
     if (btn) btn.disabled = true;
+
+    /* 立刻弹出终端窗口：命令在执行前就写进流里，页面边跑边读，不用等结束。 */
+    startDepsConsole();
+
     try {
       const data = await postJSON('api/deps-install', {});
-      if (progress) {
-        progress.hidden = true;
-        progress.textContent = '';
+      const failed = (data && (data.hard_failed || data.failed)) || [];
+      const lines = depsFailureLines(data);
+      if (failed.length || lines.length) {
+        await stopDepsConsole('未补齐：' + lines.slice(0, 4).join('；'));
+        setNotice('部分工具未补齐：' + (failed.join('、') || '见上方原因') + '。', 'warn');
+      } else {
+        await stopDepsConsole('全部就绪，可以关闭这个窗口。');
+        setNotice('依赖补齐完成。', 'ok');
       }
-      const failed = (data && data.failed) || [];
-      setNotice(failed.length
-        ? '部分工具未补齐：' + failed.join('、') + '。可稍后重试。'
-        : '依赖补齐完成。', failed.length ? 'warn' : 'ok');
       await checkToolDeps();
     } catch (error) {
-      if (progress) {
-        progress.className = 'deps-progress bad';
-        progress.textContent = '补齐失败：' + error.message;
-      }
+      await stopDepsConsole('补齐失败：' + error.message);
       setNotice(error.message, 'bad');
     }
   }

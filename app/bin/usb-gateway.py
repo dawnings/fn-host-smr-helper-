@@ -15,7 +15,7 @@ import stat
 import subprocess
 import time
 from threading import RLock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # Unix socket 没有网络层的身份，getpeereid 那一套在 Linux 上要走 SO_PEERCRED。
 # 拿到的 uid/gid/pid 用来做审计日志：这个 socket 的前面是 root 权限的磁盘操作，
@@ -150,6 +150,7 @@ PATCH_ALLOWLIST_ROUTES = {"/api/patch-allowlist",
                           "/app/com-dawnings-hm-smr-helper/api/patch-allowlist"}
 RECONCILE_APPLY_ROUTES = {"/api/reconcile-apply", "/app/com-dawnings-hm-smr-helper/api/reconcile-apply"}
 DEPS_STATUS_ROUTES = {"/api/deps-status", "/app/com-dawnings-hm-smr-helper/api/deps-status"}
+DEPS_LOG_ROUTES = {"/api/deps-log", "/app/com-dawnings-hm-smr-helper/api/deps-log"}
 DEPS_INSTALL_ROUTES = {"/api/deps-install", "/app/com-dawnings-hm-smr-helper/api/deps-install"}
 
 # Only one dependency install at a time.  A source build can take ten minutes,
@@ -358,6 +359,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in DEPS_STATUS_ROUTES:
             self.deps_status_route(path)
+            return
+        if path in DEPS_LOG_ROUTES:
+            self.deps_log_route(path)
             return
         if path in DEPS_INSTALL_ROUTES:
             self.deps_install_route(path)
@@ -953,6 +957,15 @@ class Handler(BaseHTTPRequestHandler):
         status = 200
         try:
             data = deps.status(root=self.server.root, var=self.server.var)
+            # 补齐进行中时把实时进度一起带出去，页面据此显示正在跑哪条命令。
+            try:
+                progress = json.loads(
+                    (self.server.var / "deps-install.progress.json").read_text(
+                        encoding="utf-8"))
+            except (OSError, ValueError):
+                progress = {}
+            if isinstance(data, dict):
+                data["progress"] = progress
         except Exception as error:
             # Read-only endpoint: a broken probe must not take the page down.
             print("Deps status failed: {!r}".format(error), flush=True)
@@ -960,6 +973,38 @@ class Handler(BaseHTTPRequestHandler):
             data = {"ok": False, "tools": [], "missing": [], "installable": [],
                     "error": "读取依赖状态失败：{}".format(error)}
         self._send_json(status, data)
+
+    def deps_log_route(self, path):
+        """增量返回补齐过程的实时输出。
+
+        页面带着上次读到的 offset 轮询，只取新增部分，边跑边刷。文件不存在
+        （还没开始过）时返回空文本，不是错误。
+        """
+        if self.command not in {"GET", "HEAD"}:
+            self.send_error(405)
+            return
+        # 只读方法默认放行给所有登录用户，但这条会暴露 root 命令的原始输出
+        # （软件源、路径、编译日志），所以额外要求管理员。
+        if not is_admin(self.headers) and not (
+                self.server.var / "allow-nonadmin-write").exists():
+            self.send_error(403, "Only administrators may read the install log")
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            offset = max(0, int((query.get("offset") or ["0"])[0]))
+        except (TypeError, ValueError):
+            offset = 0
+        target = self.server.var / "deps-install.stream.log"
+        try:
+            blob = target.read_bytes()
+        except OSError:
+            blob = b""
+        if offset > len(blob):
+            offset = 0
+        self._send_json(200, {
+            "offset": len(blob),
+            "text": blob[offset:].decode("utf-8", "replace"),
+        })
 
     def deps_install_route(self, path):
         """Install the missing formatting tools; needs the CSRF token.
@@ -997,11 +1042,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("有磁盘任务正在运行，请等待完成后再补齐依赖。")
             if not DEPS_INSTALL_LOCK.acquire(blocking=False):
                 raise ValueError("已有补齐依赖任务正在运行，请等待完成。")
+            print("Deps install: 开始补齐（结果与命令见 deps-install.json / 本日志）",
+                  flush=True)
             try:
                 data = deps.install(root=self.server.root, var=self.server.var)
             finally:
                 DEPS_INSTALL_LOCK.release()
             data["ok"] = bool(data.get("ok"))
+            # 逐工具把结果打一行，页面不展开时也能从日志看清装了什么、失败在哪。
+            for item in data.get("results") or []:
+                print("Deps install: {name} {action} {method} {version} {message}".format(
+                    name=item.get("name", "?"),
+                    action=item.get("action", "?"),
+                    method=item.get("method") or "-",
+                    version=item.get("version") or "-",
+                    message=item.get("message") or ""), flush=True)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
                 http.client.HTTPException) as error:
             print("Deps install: {}".format(error), flush=True)

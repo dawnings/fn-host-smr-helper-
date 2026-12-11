@@ -257,6 +257,17 @@
   </form>
 </dialog>
 
+<dialog id="deps-console" class="dialog wide" tabindex="-1">
+  <div class="dialog-head"><h2>补齐依赖</h2><button type="button" class="icon-btn" data-close="deps-console" aria-label="关闭">×</button></div>
+  <div class="dialog-body">
+    <p class="hint" id="deps-console-state">准备开始……</p>
+    <pre class="console" id="deps-console-log"></pre>
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="deps-console-close" data-close="deps-console" disabled>关闭</button>
+    </div>
+  </div>
+</dialog>
+
 <noscript><p class="hint">需要启用 JavaScript 才能使用这个页面。</p></noscript>
 <script src="app.js"></script>
 </body>

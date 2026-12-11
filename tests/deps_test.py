@@ -134,6 +134,8 @@ class Machine:
             return self._answer(label, 0 if self.build_ok else 2,
                                 "" if self.build_ok else
                                 "make: *** [Makefile:12: mkzonefs] Error 1")
+        if command[0].endswith("autogen.sh"):
+            return self._answer("生成 configure", 0, "")
         if base == "cc" or command[0].endswith("configure"):
             return self._answer("配置编译", 0, "")
         return 127, "没有这个命令"

@@ -86,6 +86,10 @@ TOOL_DIRS = ("/usr/sbin", "/sbin", "/usr/bin", "/bin",
              "/usr/local/sbin", "/usr/local/bin")
 
 JOURNAL = "deps-install.json"
+# 补齐过程中的实时进度：当前在补哪个工具、正在跑哪条命令。页面轮询这个文件。
+PROGRESS = "deps-install.progress.json"
+# 实时执行流：命令在**执行前**先写一行，输出在**执行后**追加。页面边跑边读。
+STREAM = "deps-install.stream.log"
 
 # One entry per tool.  minimum=None means "any version will do".  system=True
 # means the tool belongs to the base OS: it is probed and reported, never
@@ -94,6 +98,34 @@ JOURNAL = "deps-install.json"
 #
 # The minimum versions match force_initialize.MIN_VERSIONS; _aligned_specs()
 # re-reads them from that module when it is importable so the two cannot drift.
+# 编译工具链：缺任何一项，所有源码编译都会在中途失败。补齐开始时先统一装好，
+# 而不是等到某个工具需要编译时才发现 gcc 或 autoreconf 不在。
+BUILD_TOOLCHAIN = (
+    ("build-essential", ("gcc", "make", "ld")),
+    ("autoconf", ("autoreconf",)),
+    ("automake", ("automake",)),
+    ("libtool", ("libtoolize",)),
+    ("pkg-config", ("pkg-config",)),
+    ("gettext", ("msgfmt",)),
+)
+
+
+def msgfmt_stub():
+    """configure 只需要「有这个命令」；翻译目录本项目用不到。
+
+    xfsprogs 的 configure 在找不到 msgfmt 时直接 FATAL，但生成的 .mo 只影响
+    mkfs.xfs 的本地化提示。这里给一个空壳：解析 -o 参数，写出空文件即可。
+    """
+    return (
+        "#!/bin/sh\n"
+        "# 只为让 configure 通过：不生成翻译，二进制用不到。\n"
+        "out=\n"
+        "for a in \"$@\"; do [ \"$prev\" = \"-o\" ] && out=\"$a\"; prev=\"$a\"; done\n"
+        "[ -n \"$out\" ] && : > \"$out\"\n"
+        "exit 0\n"
+    )
+
+
 DEFAULT_SPECS = (
     {
         "name": "mkfs.xfs",
@@ -103,9 +135,21 @@ DEFAULT_SPECS = (
         "modes": ("xfs-zoned", "fnos-xfs"),
         "packages": ("xfsprogs",),
         "tiers": ("bookworm-backports", "sid"),
+        # 源码编译前要补齐的构建依赖：xfsprogs 的 configure 会因缺 msgfmt
+        # （gettext）直接 FATAL，其余是编译 xfsprogs 本身需要的头文件。
+        # 逐个尝试安装，缺哪个不影响其它包的尝试。
+        "build_packages": ("gettext", "uuid-dev", "libblkid-dev",
+                           "liburcu-dev", "zlib1g-dev", "libedit-dev",
+                           "pkg-config"),
         "source": {
-            "urls": ("https://mirrors.edge.kernel.org/pub/linux/utils/fs/xfs/"
-                     "xfsprogs/xfsprogs-6.15.0.tar.xz",),
+            # 6.15.0 是实测能在这类机器上编译通过的版本，放首选；Debian 源码池
+            # 的 7.2.0 作为后备（国内镜像快，但版本更新、未在本机验证过）。
+            "urls": ("https://cdn.kernel.org/pub/linux/utils/fs/xfs/"
+                     "xfsprogs/xfsprogs-6.15.0.tar.xz",
+                     "https://mirrors.ustc.edu.cn/debian/pool/main/x/xfsprogs/"
+                     "xfsprogs_7.2.0.orig.tar.xz",
+                     "https://mirrors.edge.kernel.org/pub/linux/utils/fs/xfs/"
+                     "xfsprogs/xfsprogs-6.15.0.tar.xz"),
             "configure": ("--prefix=/usr",),
             "make": ("make", "-j2"),
         },
@@ -128,15 +172,20 @@ DEFAULT_SPECS = (
         "modes": ("zonefs",),
         "packages": ("zonefs-tools",),
         "tiers": ("bookworm-backports", "sid"),
+        # autotools 工程：没有现成 Makefile，必须先生成 configure。
+        "build_packages": ("autoconf", "automake", "libtool", "pkg-config"),
         "source": {
-            # git.kernel.org snapshot tarballs: the top level directory is
-            # named after the ref, so extraction strips one component instead
-            # of hardcoding a directory name.
-            "urls": ("https://git.kernel.org/pub/scm/linux/kernel/git/dlemoal/"
-                     "zonefs-tools/snapshot/zonefs-tools-v1.6.0.tar.gz",
-                     "https://git.kernel.org/pub/scm/linux/kernel/git/dlemoal/"
-                     "zonefs-tools/snapshot/v1.6.0.tar.gz"),
-            "configure": None,
+            "urls": (
+                # Debian 源码池里的上游 tarball 最稳，镜像多、不会 404。
+                "https://deb.debian.org/debian/pool/main/z/zonefs-tools/"
+                "zonefs-tools_1.6.0.orig.tar.gz",
+                "https://git.kernel.org/pub/scm/linux/kernel/git/dlemoal/"
+                "zonefs-tools/snapshot/zonefs-tools-v1.6.0.tar.gz",
+                "https://github.com/damien-lemoal/zonefs-tools/archive/"
+                "refs/tags/v1.6.0.tar.gz",
+            ),
+            "autogen": ("./autogen.sh",),
+            "configure": ("--prefix=/usr",),
             "make": ("make",),
         },
     },
@@ -354,20 +403,55 @@ def run(command, timeout, cwd=None, env=None):
 
 
 def download_tarball(url, path, timeout=DOWNLOAD_TIMEOUT):
-    """Fetch one tarball with the standard library, so no curl is needed.
+    """Fetch one tarball, preferring curl over urllib.
 
-    Returns (ok, detail) instead of raising, like every other step here.
+    curl 的行为和用户手工下载一致：连接阶段有独立超时、自动处理重定向、
+    失败时退出码和原因一目了然。urllib 会读 http_proxy/https_proxy 之类的
+    环境变量，而应用是被 fnOS 拉起的，环境与登录 shell 不同 —— 一旦带着
+    指向不存在的代理，就会在「没有输出的情况下」卡满整个超时。
+
+    返回 (ok, detail)，和其他步骤一样不抛异常。
     """
+    curl = shutil.which("curl")
+    reason = ""
+    if curl:
+        # 和手工下载完全一致：curl -LO <url>，工作目录设成临时目录，文件名由
+        # curl 按 URL 取。只额外加 --max-time，避免网络卡住时无限等待。
+        # 不加 --retry：带上它 curl 会把 404 也报成退出码 0。
+        target_dir = os.path.dirname(str(path)) or "."
+        command = [curl, "-fLO", "--max-time", str(int(timeout)), url]
+        code, output = run(command, int(timeout) + 30, cwd=target_dir)
+        produced = os.path.join(target_dir, os.path.basename(url))
+        if produced != str(path) and os.path.exists(produced):
+            try:
+                os.replace(produced, str(path))
+            except OSError:
+                pass
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        if code == 0 and size > 0:
+            return True, "{} 字节".format(size)
+        reason = "下载失败（curl 退出码 {}，文件 {} 字节）：{}".format(
+            code, size, (output or "").strip()[:200])
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    # curl 不可用或失败时的兜底：不读代理环境变量、只信系统默认路由。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     request = urllib.request.Request(url, headers={"User-Agent": "smr-manager-deps"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             with open(path, "wb") as handle:
                 shutil.copyfileobj(response, handle, 1 << 20)
     except OSError as error:   # URLError, HTTPError and disk errors are all OSError
-        return False, "下载失败：{}".format(error)
+        return False, reason or "下载失败：{}".format(error)
     except ValueError as error:
         return False, "下载地址无效：{}".format(error)
-    return True, ""
+    return True, "{} 字节".format(os.path.getsize(path))
 
 
 # ---------------------------------------------------------------------------
@@ -437,6 +521,15 @@ class Deps:
         self.log = []
         self._probed = {}
         self._apt_state = None
+        self._progress_state = {}
+        # 只有在 install() 里才写进度文件，保证 status() 严格只读。
+        self._installing = False
+        # 编译工具链是否已经检查/补齐过（一次补齐只做一次）。
+        self._toolchain_ready = False
+        # 本轮已经成功装过的包：工具链阶段装过的，构建依赖阶段不要重复装。
+        self._apt_installed = set()
+        # 源码编译时临时加到 PATH 前面的目录（msgfmt 空壳）。
+        self._build_path = ""
         self._apt_detail = ""
 
     # -- reporting ---------------------------------------------------------
@@ -449,6 +542,9 @@ class Deps:
         self.log.append(message)
         if len(self.log) > 200:
             del self.log[:-200]
+        # 每一步都要进实时流：下载、构建依赖、跳过档位这些不经过 _call，
+        # 只走 _note，否则弹框里会长时间一片空白。
+        self._stream(message)
         if self.echo:
             print(message, flush=True)
 
@@ -458,6 +554,77 @@ class Deps:
                 return spec
         raise KeyError(name)
 
+    def _ensure_toolchain(self):
+        """源码编译前把工具链装齐，一次补齐只做一次。
+
+        缺 gcc/make/ld/autoreconf 时，configure 或 make 会在中途失败，报错是
+        工具层的（例如 "No targets specified"），看不出根因。所以在第一次真正
+        要编译之前先补齐；机器上不需要编译时不会碰 apt。
+        """
+        if self._toolchain_ready:
+            return
+        self._toolchain_ready = True
+        for package, probes in BUILD_TOOLCHAIN:
+            missing = [name for name in probes if not self.which(name)]
+            if not missing:
+                continue
+            if not self.allow_apt:
+                self._note("编译工具 {} 缺失（{}），且已禁用 apt".format(
+                    package, "/".join(missing)))
+                continue
+            if not self._apt_available():
+                self._note("编译工具 {} 缺失（{}），无法自动安装：{}".format(
+                    package, "/".join(missing), self._apt_detail or "apt 不可用"))
+                continue
+            ok, detail = self._apt_install(package, None)
+            if ok:
+                self._apt_installed.add(package)
+            self._note("编译工具 {}（缺 {}）：{}".format(
+                package, "/".join(missing),
+                "已安装" if ok else "安装失败 - {}".format((detail or "")[:160])))
+
+    def _progress(self, **fields):
+        """把当前进度写进数据目录，供页面轮询显示。
+
+        这是给外部看的状态，任何写入失败都不允许影响补齐本身。
+        """
+        # status() 必须是只读的：只有真正在补齐时才写进度文件。
+        if self.var is None or not self._installing:
+            return
+        self._progress_state.update(fields)
+        self._progress_state["updated"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        try:
+            self.var.mkdir(parents=True, exist_ok=True)
+            target = self.var / PROGRESS
+            temporary = target.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(self._progress_state, ensure_ascii=False, indent=2))
+            os.replace(str(temporary), str(target))
+        except OSError:
+            pass
+
+    def _stream(self, text):
+        """把一行写进实时执行流，供弹框边跑边显示。
+
+        命令在执行**之前**就写出去，用户看到的是「接下来要跑什么」，而不是
+        事后总结。写失败不影响补齐本身。
+        """
+        if self.var is None or not self._installing:
+            return
+        line = str(text).rstrip("\n")
+        if not line.strip():
+            return
+        stamp = time.strftime("%H:%M:%S")
+        try:
+            # 目录可能还没建（第一次写发生在 install() 建目录之前）。
+            self.var.mkdir(parents=True, exist_ok=True)
+            with open(self.var / STREAM, "a", encoding="utf-8") as handle:
+                for part in line.splitlines():
+                    handle.write("[{}] {}\n".format(stamp, part))
+        except OSError:
+            pass
+
     def _call(self, command, timeout, cwd=None):
         """Run one command with the non-interactive apt environment applied.
 
@@ -465,7 +632,20 @@ class Deps:
         subprocess helper) so a test that injects a runner can see that
         DEBIAN_FRONTEND=noninteractive was really requested.
         """
-        return self.runner(command, timeout, cwd=cwd, env=dict(BASE_ENV))
+        env = dict(BASE_ENV)
+        if self._build_path:
+            env["PATH"] = self._build_path + os.pathsep + os.environ.get("PATH", "")
+        shown = " ".join(str(part) for part in command)
+        self._note("$ " + shown + ("（超时 {} 秒）".format(int(timeout))))
+        # _note 会把这一行也写进实时流，且发生在执行之前。
+        self._progress(step=shown, step_timeout=int(timeout))
+        code, output = self.runner(command, timeout, cwd=cwd, env=env)
+        lines = [line for line in str(output or "").strip().splitlines() if line]
+        for line in lines[-12:]:
+            self._stream("  " + line)
+        # 输出行已经逐条进了实时流，这里只补退出码，避免重复。
+        self._note("  -> rc={}".format(code))
+        return code, output
 
     # -- probing -----------------------------------------------------------
 
@@ -690,7 +870,7 @@ class Deps:
             steps.append({"step": label, "result": "failed", "detail": detail})
             self._note("{}：{}".format(label, detail))
             return False, detail
-        self._note("{}：{}".format(label, " ".join(str(part) for part in command)))
+        self._note(label)
         code, output = self._call(command, remaining, cwd=cwd)
         if code != 0:
             if code == TIMEOUT_RC:
@@ -733,6 +913,11 @@ class Deps:
         steps.append({"step": "检查磁盘空间", "result": "ok",
                       "detail": "剩余 {} MiB".format(free // MB)})
 
+        # 编译工具链（gcc/make/ld/autoreconf/automake/libtool/pkg-config/gettext）
+        # 必须在下面这道闸门之前装好：缺 make 或 cc 时，闸门会直接返回
+        # 「缺少 xxx，无法编译」，根本没机会安装。
+        self._ensure_toolchain()
+
         for tool in ("tar", "make") + (("cc",) if source.get("configure") else ()):
             if not self.which(tool):
                 detail = "缺少 {}，无法编译".format(tool)
@@ -747,6 +932,7 @@ class Deps:
             fetched = False
             for url in source["urls"]:
                 self._note("下载源码 {}（超时 {} 秒）".format(url, DOWNLOAD_TIMEOUT))
+                self._progress(step="下载 " + url)
                 ok, detail = self.download(url, str(archive))
                 if ok:
                     fetched = True
@@ -766,20 +952,80 @@ class Deps:
             if not ok:
                 return False, detail, steps
 
+            # 构建依赖：缺 gettext 时 xfsprogs 的 configure 会直接 FATAL，
+            # 所以要在这里补上。逐个装，某个包名不可用不影响其它包。
+            # build_packages 写在 spec 顶层（和 packages/tiers 同级），也允许
+            # 写在 source 里；两处都认，避免再次出现「配了却没装」。
+            for package in (spec.get("build_packages")
+                            or source.get("build_packages") or ()):
+                if package in self._apt_installed:
+                    continue
+                if not self.allow_apt:
+                    break
+                if not self._apt_available():
+                    detail = "构建依赖无法自动安装（{}），继续尝试编译".format(
+                        self._apt_detail)
+                    steps.append({"step": "构建依赖", "result": "skipped",
+                                  "detail": detail})
+                    self._note(detail)
+                    break
+                ok, detail = self._apt_install(package, None)
+                if ok:
+                    self._apt_installed.add(package)
+                steps.append({"step": "构建依赖 " + package,
+                              "result": "ok" if ok else "failed",
+                              "detail": detail})
+                self._note("构建依赖 {}：{}".format(package, detail))
+
+            # 解压根目录可能多套一层，真正的构建目录看构建脚本在哪。
+            # 解压根目录直接用；只有它本身没有构建脚本时才往下找一层。
+            # 早先的写法在 work 命中后没有停下，会一路走到 scrub/ 这种子目录，
+            # 那里的 Makefile 引用 ../include/builddefs，于是 make 直接失败。
+            markers = ("configure", "configure.ac", "Makefile",
+                       "makefile", "GNUmakefile", "meson.build")
+            build_root = work
+            if not any((work / name).exists() for name in markers):
+                for candidate in sorted(p for p in work.iterdir() if p.is_dir()):
+                    if any((candidate / name).exists() for name in markers):
+                        build_root = candidate
+                        break
+
+            # gettext 的 msgfmt 只用来生成翻译目录，本应用只要二进制。缺它时
+            # 用空壳顶上，避免 configure 直接 FATAL。
+            self._build_path = ""
+            if (build_root / "configure").exists() and not self.which("msgfmt"):
+                shim_dir = work / ".shim"
+                shim_dir.mkdir(exist_ok=True)
+                stub = shim_dir / "msgfmt"
+                stub.write_text(msgfmt_stub())
+                stub.chmod(0o755)
+                self._build_path = str(shim_dir)
+                self._note("未安装 gettext，用 msgfmt 空壳跳过翻译生成")
+
+            steps.append({"step": "构建目录", "result": "ok",
+                          "detail": str(build_root)})
+
+            autogen = source.get("autogen")
+            if autogen:
+                ok, detail = self._build_step("生成 configure", list(autogen),
+                                              deadline, steps, cwd=build_root)
+                if not ok:
+                    return False, detail, steps
+
             configure = source.get("configure")
-            if configure:
+            if configure is not None and (build_root / "configure").exists():
                 ok, detail = self._build_step("配置编译",
-                                              [str(work / "configure")] + list(configure),
-                                              deadline, steps, cwd=work)
+                                              [str(build_root / "configure")] + list(configure),
+                                              deadline, steps, cwd=build_root)
                 if not ok:
                     return False, detail, steps
             ok, detail = self._build_step("编译",
                                           list(source.get("make") or ("make",)),
-                                          deadline, steps, cwd=work)
+                                          deadline, steps, cwd=build_root)
             if not ok:
                 return False, detail, steps
             ok, detail = self._build_step("安装", ["make", "install"],
-                                          deadline, steps, cwd=work)
+                                          deadline, steps, cwd=build_root)
             if not ok:
                 return False, detail, steps
             return True, "", steps
@@ -834,6 +1080,12 @@ class Deps:
                     record["steps"].append(step)
                     if not ok:
                         failures.append(detail)
+                        # 这个 release 根本不在软件源里（例如没配 sid）时，
+                        # 后面的 tier 只会重复同样的报错，直接放弃 apt。
+                        if ("APT::Default-Release" in detail
+                                or "not available in the sources" in detail):
+                            self._note("软件源里没有 {}，跳过其余 apt 档位".format(tier))
+                            break
                         continue
                     refreshed = self._refresh(name)
                     if refreshed["ok"]:
@@ -886,13 +1138,27 @@ class Deps:
         fresh status, so the page can re-render from one answer.
         """
         started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self._installing = True
+        # 每轮重新开始记，弹框里不会混进上一轮的内容。
+        if self.var is not None:
+            try:
+                self.var.mkdir(parents=True, exist_ok=True)
+                (self.var / STREAM).write_text("", encoding="utf-8")
+            except OSError:
+                pass
         results = []
         # 编译工具链先补齐：mkfs.xfs / mkzonefs 的源码兜底要用 make 和 cc，而它们
         # 排在表尾。空机器上一轮里先跑源码编译就会以「缺少 make，无法编译」告终，
         # 要等第二次 --install 才成功。按"先补编译器、再补格式化工具"排序即可。
         ordered = ([spec for spec in self.specs if spec.get("tier") == "compat"] +
                    [spec for spec in self.specs if spec.get("tier") != "compat"])
-        for spec in ordered:
+        for index, spec in enumerate(ordered, 1):
+            self._progress(phase="running", tool=spec["name"],
+                           tool_label=spec.get("label") or spec["name"],
+                           index=index, done=index - 1, total=len(ordered),
+                           step="", started=started, finished="")
+            self._stream("=== [{}/{}] {} ===".format(
+                index, len(ordered), spec.get("label") or spec["name"]))
             try:
                 results.append(self._install_one(spec))
             except Exception as error:   # one broken tool must not stop the rest
@@ -952,6 +1218,10 @@ class Deps:
             "host": current["host"],
             "log": list(self.log),
         }
+        self._progress(phase="done", tool="", step="", done=len(ordered),
+                       total=len(ordered), started=started,
+                       finished=result["finished"],
+                       ok=result["ok"], counts=result["counts"])
         self._write_journal(result)
         return result
 
