@@ -310,15 +310,6 @@ def _assert_idle(device):
                            "（fuser -m {}）。".format(device))
 
 
-def _release_device(device):
-    """Unmount everything on the device, then make sure nothing holds it."""
-    for mountpoint in _mountpoints(device):
-        result = run(["umount", "--", mountpoint], check=False)
-        if result.returncode:
-            run(["umount", "--lazy", "--", mountpoint])
-    _assert_idle(device)
-
-
 def dm_supported():
     try:
         run([DMZADM, "--version"], timeout=5)
@@ -360,7 +351,7 @@ def _read_uuid(target, mode):
 
 def _format_zoned(device, serial, model, mode, dm, root):
     """Create a filesystem directly or on a dm-zoned mapping."""
-    _release_device(device)
+    _assert_idle(device)
     if _mapper(dm).exists():
         run([DMZADM, "--stop", device])
         run(["udevadm", "settle", "--timeout=10"], check=False)
@@ -822,7 +813,7 @@ def remount_volume(var, serial, requested=None):
 
 
 def initialize(var, root, serial, device_name, model, mode, confirm,
-               mount_name=None):
+               mount_name=None, confirmed_mounts=None):
     if not isinstance(serial, str) or not serial or confirm != serial:
         raise ValueError("请准确输入所选硬盘的完整序列号。")
     mode = normalize_mode(mode)
@@ -831,7 +822,6 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
         raise ValueError("请选择格式化用途。")
     if not choice["available"]:
         raise ValueError(choice["reason"] or "所选格式化方式当前不可用。")
-    device = _selected_device(device_name, serial)
     dm = "SMR_" + serial
     if mode == DM_BTRFS and len(dm.encode()) >= 32:
         raise ValueError("dm-zoned 映射名最长 31 字节，当前序列号过长。")
@@ -839,6 +829,9 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
 
     with open(Path(var) / "smr-manager.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        import plain
+        device = _selected_device(device_name, serial)
+        plain.prepare_hm(device_name, serial, confirmed_mounts)
         journal_path = _journal(var, serial, "running", "按页面选中的设备重建存储")
         try:
             record, fs_uuid = _format_zoned(device, serial, model, mode, dm, root)

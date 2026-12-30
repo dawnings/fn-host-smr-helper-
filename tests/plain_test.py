@@ -114,6 +114,39 @@ class PlainTests(unittest.TestCase):
         for disk in plain.inventory()["ordinary"]:
             self.assertIn("共用", disk["blocked"])
 
+    def test_hm_mapped_reformat(self):
+        (self.root / "dm-4/slaves/sda").mkdir(parents=True)
+
+        def run(args, **kw):
+            if args[0] == "umount":
+                self.dm["mountpoints"] = [None]
+            if args[:2] == ["dmsetup", "remove"]:
+                self.hm["children"] = []
+            return self.run_fake(args, **kw)
+
+        with patch.object(plain, "SYS_BLOCK", self.root), patch.object(fmt, "run", run):
+            plain.prepare_hm("sda", "HGST", ["/vol5"])
+        self.assertLess(self.log.index(["umount", "--", "/vol5"]),
+                        self.log.index(["dmsetup", "remove", "/dev/dm-4"]))
+
+    def test_hm_reformat_refusals(self):
+        with self.assertRaisesRegex(ValueError, "挂载点已变化"):
+            plain.prepare_hm("sda", "HGST", [])
+        self.disk.update(mountpoints=["/vol5"])
+        with self.assertRaisesRegex(ValueError, "共用"):
+            plain.prepare_hm("sda", "HGST", ["/vol5"])
+        self.dm["mountpoints"] = ["/"]
+        with self.assertRaisesRegex(ValueError, "系统盘"):
+            plain.prepare_hm("sda", "HGST", ["/"])
+        self.assertTrue(all(cmd[0] == "lsblk" for cmd in self.log))
+
+    def test_hm_busy_mount(self):
+        self.hm.update(children=[], mountpoints=["/vol00/media1"])
+        with self.assertRaisesRegex(ValueError, "仍被占用"):
+            plain.prepare_hm("sda", "HGST", ["/vol00/media1"])
+        self.assertIn(["umount", "--", "/vol00/media1"], self.log)
+        self.assertFalse(any("--lazy" in cmd for cmd in self.log))
+
     def test_mapping(self):
         inv = plain.inventory()
         self.assertEqual([d["name"] for d in inv["ordinary"]], ["sdb"])

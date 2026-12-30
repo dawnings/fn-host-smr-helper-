@@ -30,6 +30,9 @@ vm.runInNewContext(app.replace('  init();', `
   assert.match(table, /存储空间 5/);
   assert.equal(table.split('<strong>外置卷</strong>').length, 3);
   assert(table.includes('/vol00/media1') && table.includes('/vol00/media2'));
+  for (const item of [systemDisk, state.data.disks[2], state.data.disks[3]]) {
+    assert.equal(diskActionsHtml(item, statusOf(item)).split('data-act="format"').length, 2);
+  }
   assert.match(statusOf(systemDisk).fileSystem, /F2FS/);
   assert.match(statusOf(state.data.disks[2]).fileSystem, /XFS/);
   state.diskKind='ordinary';

@@ -1,4 +1,5 @@
 """Exercise external volume operations without opening a block device."""
+import json
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,10 @@ class ExternalTests(unittest.TestCase):
 
         def run(args, **kwargs):
             calls.append(args)
+            if args[0] == "lsblk":
+                disk = dict(type="disk", name="sda", kname="sda", serial="TEST",
+                            size=100000, zoned="host-managed", mountpoints=mounted)
+                return CompletedProcess(args, 0, json.dumps({"blockdevices": [disk]}), "")
             if "--start" in args:
                 mapper.touch()
             if "--stop" in args:

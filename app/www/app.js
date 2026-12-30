@@ -528,7 +528,7 @@
       ready: status.dmMode && !status.mapped ? '挂载时自动恢复 dm-zoned 映射。' : '文件系统已就绪，点击「挂载使用」即可访问。',
       mounted: '解除链接前请关闭正在访问挂载目录的程序。',
       broken: '记录中的设备未出现，请检查连接并重新识别。',
-      busy: '这块盘正被其他用途占用，先不要格式化或挂载。',
+      busy: '请先关闭使用该盘的程序。共享卷请先释放，系统盘需离线处理。',
       unknown: '未找到格式记录，请先核对硬盘用途。',
       error: '状态不完整或后端报告异常；在原因明确前不会提供挂载操作。'
     };
@@ -573,7 +573,7 @@
     };
 
     if (externalOwner) {
-      const view = finish('busy', '该硬盘由系统或其他应用使用，挂载信息仅供查看。');
+      const view = finish('busy', '格式化会卸载独立数据盘并清空整盘。共享卷请先释放，系统盘需离线处理。');
       if (mounts.length) view.label = '已挂载';
       return view;
     }
@@ -1068,7 +1068,9 @@
 
   function diskActionsHtml(disk, status) {
     const primary = primaryOf(disk, status);
-    return mappingButtons(disk, status) + actionsOf(status).map(type => {
+    const actions = actionsOf(status).slice();
+    if (!disk.ordinary && disk.serial && disk.name && !actions.includes('format')) actions.push('format');
+    return mappingButtons(disk, status) + actions.map(type => {
       let disabled = isBusy();
       let reason = '';
       if (type === 'release' && (status.mounts.length || !status.mapped)) {
@@ -1616,8 +1618,16 @@
     if (nameField) nameField.value = '';
     const target = $('#format-target');
     if (target) target.textContent = [disk.model || disk.name || '未知型号', disk.serial || '序列号未知', sizeText(disk.size)].join(' · ');
-    if (target && disk.ordinary && disk.mounts.length) {
-      target.textContent += ' · 确认后先卸载 ' + disk.mounts.join('、') + '，再清空整盘。卸载失败将停止。';
+    const mounts = statusOf(disk).mounts;
+    state.formatMounts = mounts.slice();
+    if (target && mounts.length) {
+      target.textContent += ' · 确认后先卸载 ' + mounts.join('、') + '，再清空整盘。卸载失败将停止。';
+    }
+    if (target && !disk.ordinary) {
+      target.textContent += ' 单盘 linear 或 zoned 映射会一并删除。';
+      if (mounts.some(m => /^\/vol[1-9]\d*$/.test(m))) {
+        target.textContent += ' 本版本不会删除飞牛存储空间登记，请先在存储管理中处理登记。';
+      }
     }
     // 预设优先（表格/详情页入口），否则沿用这块盘现有的模式，最后用推荐项。
     const wanted = preset || statusOf(disk).mode || (disk.ordinary ? 'ext4' : '');
@@ -1678,7 +1688,7 @@
         model: disk.model,
         mode: mode,
         confirm: value,
-        confirmed_mounts: disk.ordinary ? disk.mounts : undefined,
+        confirmed_mounts: state.formatMounts,
         mount_name: mountName || undefined
       });
       await refresh(true);
