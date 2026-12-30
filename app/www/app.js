@@ -820,6 +820,25 @@
   /* 渲染：设置                                                          */
   /* ------------------------------------------------------------------ */
 
+  function toolRow(item) {
+    const source = item.source === 'bundled' ? '应用内置' : item.source === 'system' ? '系统安装' : '未找到';
+    const status = item.ok ? '正常' : item.state === 'old' ? '版本低' : item.path ? '异常' : '缺失';
+    const version = item.version ? ' ' + item.version : '';
+    const notes = [];
+    if (item.label && item.label !== item.name) notes.push(item.label);
+    if (item.minimum) notes.push('要求 ≥ ' + item.minimum);
+    if (item.modes?.length) notes.push(item.modes.map(m => m === 'compat-compile' ? '兼容层编译' : m).join(' / '));
+    if (!item.ok) notes.push(item.reason || (item.package ? '需要 ' + item.package : '请重新安装应用'));
+    return '<details class="tool-entry"><summary>' +
+      '<span class="tool-title">' + esc(item.name) + esc(version) + '</span>' +
+      '<span class="badge ' + (item.source === 'bundled' ? 'info' : 'muted') + '">' + source + '</span>' +
+      '<span class="badge ' + (item.ok ? 'ok' : 'warn') + '">' + status + '</span></summary>' +
+      '<div class="tool-info">' +
+      (item.path ? '<div>使用路径 <code>' + esc(item.path) + '</code></div>' : '<div>未找到可用路径</div>') +
+      (item.real_path && item.real_path !== item.path ? '<div>链接目标 <code>' + esc(item.real_path) + '</code></div>' : '') +
+      (notes.length ? '<div>' + esc(notes.join(' · ')) + '</div>' : '') + '</div></details>';
+  }
+
   function renderDeps(data) {
     const box = $('#deps-list');
     if (!box) return;
@@ -864,12 +883,10 @@
       state.toolDeps = data;
       button.disabled = !data.installable.length || !!depsLogTimer;
       summary.textContent = data.ok ? '环境依赖已齐全。' :
-        '待补齐 ' + data.missing.join('、') + (data.installable.length ? '' : '。系统未提供 apt-get。');
-      list.innerHTML = data.tools.filter(t => !t.ok || t.version || t.name.startsWith('内核头文件')).map(t =>
-        '<div class="dep-row"><span class="dep-name mono">' + esc(t.name) + '</span>' +
-        '<span class="badge ' + (t.ok ? 'ok' : 'warn') + '">' +
-        esc(t.ok ? t.version || '已安装' : '需要 ' + t.package) + '</span></div>').join('');
+        '待补齐 ' + data.missing.join('、') + (data.installable.length ? '' : '。请手动处理。');
+      list.innerHTML = data.tools.map(toolRow).join('');
     } catch (error) {
+      list.innerHTML = '';
       summary.textContent = '环境检查失败：' + error.message;
     }
   }

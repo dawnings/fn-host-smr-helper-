@@ -19,20 +19,41 @@ FORMAT_PACKAGES = {
 }
 
 
+def tool_location(path, root):
+    """Report the invocation path and the resolved file, including symlinks."""
+    if not path:
+        return {"path": "", "real_path": "", "source": "missing"}
+    path = os.path.abspath(path)
+    actual = os.path.realpath(path)
+    compat = os.path.realpath(Path(root) / "compat")
+    bundled = os.path.commonpath([actual, compat]) == compat
+    return {"path": path, "real_path": actual, "source": "bundled" if bundled else "system"}
+
+
 def status():
     tools = []
-    for name, pkg in PACKAGES.items():
-        tools.append({"name": name, "package": pkg, "ok": bool(shutil.which(name))})
-    release = os.uname().release
-    tools.append({"name": "内核头文件 " + release, "package": "linux-headers-" + release,
-                  "ok": (Path("/lib/modules") / release / "build/Makefile").is_file()})
+    root = fmt.COMPAT.parent
     for name, info in fmt.detect_tools().items():
         version = info["version"]
         tools.append({"name": name, "package": FORMAT_PACKAGES[name],
+                      **tool_location(info["path"], root),
                       "version": fmt._version_text(version),
+                      "minimum": fmt._version_text(fmt.MIN_VERSIONS.get(name)),
+                      "state": "old" if version and version < fmt.MIN_VERSIONS.get(name, (0,)) else "",
                       "ok": bool(version and version >= fmt.MIN_VERSIONS.get(name, (0,)))})
-    packages = sorted({t["package"] for t in tools if not t["ok"]})
-    return {"ok": not packages, "tools": tools, "missing": packages,
+    dm = fmt.DMZADM if os.access(fmt.DMZADM, os.X_OK) else ""
+    tools.append({"name": "dmzadm", **tool_location(dm, root), "ok": bool(dm)})
+    for name, pkg in PACKAGES.items():
+        path = shutil.which(name)
+        tools.append({"name": name, "package": pkg, **tool_location(path, root), "ok": bool(path)})
+    release = os.uname().release
+    headers = Path("/lib/modules") / release / "build/Makefile"
+    path = headers if headers.is_file() else None
+    tools.append({"name": "内核头文件 " + release, "package": "linux-headers-" + release,
+                  **tool_location(path, root), "ok": bool(path)})
+    missing = sorted({t.get("package", t["name"]) for t in tools if not t["ok"]})
+    packages = sorted({t["package"] for t in tools if not t["ok"] and t.get("package")})
+    return {"ok": not missing, "tools": tools, "missing": missing,
             "installable": packages if shutil.which("apt-get") else []}
 
 

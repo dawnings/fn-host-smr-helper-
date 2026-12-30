@@ -1,8 +1,8 @@
 appname                    = com-dawnings-hm-smr-helper
 version                    = 0.2.0
 display_name               = HM-SMR助手
-desc                       = 管理 HM-SMR 与普通硬盘。普通盘可整盘格式化为 EXT4、XFS、Btrfs 或 F2FS，并挂载为外置卷。HM-SMR 支持 XFS、F2FS、Btrfs（Zoned 或 dm-zoned）和 zonefs。启动时按需恢复映射，自动挂载已就绪的登记卷。
-changelog                  = 新增普通盘分类和整盘格式化，映射设备不再单独计数，可在物理盘详情中删除已卸载的单盘映射。支持环境依赖安装和只读 ZAC 扫描。
+desc                       = 管理 HM-SMR 与普通硬盘。普通盘可整盘格式化为 EXT4、XFS、Btrfs 或 F2FS，并挂载为外置卷。HM-SMR 支持 XFS、F2FS、Btrfs（Zoned 或 dm-zoned）和 zonefs。启动时按需恢复映射，自动挂载已就绪的登记卷。<br>可在 GitHub 查看完整版，当前提供 x86 预编译包。作者暂无 ARM 实机，尚未进行 ARM 实机测试。需要 ARM 完整版的用户可请 AI 协助适配、编译和打包。<br>https://github.com/dawnings/fn-host-smr-helper-/tree/main
+changelog                  = 新增普通盘分类和整盘格式化，映射设备不再单独计数，可在物理盘详情中删除已卸载的单盘映射。支持环境依赖安装和只读 ZAC 扫描。环境自检新增工具来源和实际路径。
 platform                   = x86
 source                     = thirdparty
 maintainer                 = 铁流

@@ -9,6 +9,16 @@ const document = {
   querySelectorAll() { return []; },
 };
 vm.runInNewContext(app.replace('  init();', `
+  const bundled = toolRow({name:'mkfs.xfs',version:'6.15.0',ok:true,source:'bundled',path:'/app/compat/tools/mkfs.xfs'});
+  assert.match(bundled,/应用内置/);
+  assert(bundled.includes('/app/compat/tools/mkfs.xfs'));
+  const link = toolRow({name:'gcc',ok:true,source:'system',path:'/usr/bin/gcc',real_path:'/usr/bin/gcc-12'});
+  assert.match(link,/系统安装/);
+  assert(link.includes('链接目标') && link.includes('/usr/bin/gcc-12'));
+  const missing = toolRow({name:'make',source:'missing',ok:false,path:''});
+  assert.match(missing,/未找到可用路径/);
+  assert.doesNotMatch(missing,/系统安装|应用内置/);
+  assert(!toolRow({name:'gcc',path:'<bad>',source:'system'}).includes('<bad>'));
   const disk = {name:'sdb', serial:'SSD1', ordinary:true, mounts:[], upper:[], model:'SSD'};
   state.automount={ordinary:[disk], records:[], mappings:{sda:[{kernel:'dm-4',mounted:true}]}};
   state.data={disks:[{serial:'HGST1',name:'sda',upper:['dm-4'],busy:true,mounts:['/vol5'],fstype:'xfs'},{serial:'',name:'dm-4'}]};
