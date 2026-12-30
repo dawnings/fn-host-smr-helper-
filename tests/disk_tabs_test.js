@@ -58,7 +58,7 @@ vm.runInNewContext(app.replace('  init();', `
   assert.match(diskDetailHtml(disk,statusOf(disk)), /GPT/);
   assert.match(statusOf(disk).fileSystem,/EXT4.*vfat.*XFS/);
   assert.equal(primaryOf(disk,statusOf(disk)).type,'detail');
-  assert.equal(actionsOf(statusOf(disk)).length,0);
+  assert.equal(actionsOf(statusOf(disk)).join(','),'format');
   state.disk=state.data.disks[0];
   assert(!formatModes().some(m=>Object.hasOwn(PLAIN_LABELS,m.id)));
 `), {assert, document, location:{pathname:'/app/'}, console});

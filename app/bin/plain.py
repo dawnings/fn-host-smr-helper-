@@ -94,9 +94,10 @@ def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=
         raise ValueError("请核对文件系统与完整序列号。")
     with open(lock_path(var), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        selected = next((d for d in inventory()["ordinary"]
+        report = inventory()
+        selected = next((d for d in report["ordinary"]
                          if d["name"] == device_name and d["serial"] == serial), None)
-        if not selected or selected["blocked"]:
+        if not selected or selected.get("rowKey"):
             raise ValueError(selected["blocked"] if selected else "硬盘已变化，请刷新。")
         device = selected["id"]
         tool = fmt._find_tool("mkfs." + mode)
@@ -106,14 +107,13 @@ def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=
             raise ValueError("当前序列号无法用作挂载目录名。")
         if selected["mounts"] != ([] if confirmed_mounts is None else confirmed_mounts):
             raise ValueError("挂载点已变化，请刷新后重新确认。")
-        if selected["mounts"]:
-            for point in sorted(selected["mounts"], key=len, reverse=True):
-                fmt.run(["umount", "--", point])
-            current = next((d for d in inventory()["ordinary"]
-                            if d["name"] == device_name and d["serial"] == serial), None)
-            if not current or current["blocked"] or current["mounts"]:
-                raise ValueError("卸载后设备已变化或仍被占用，已停止格式化。")
-        fmt._assert_idle(device)
+        # Let umount and the filesystem tools report actual operating-system errors.
+        for point in sorted(selected["mounts"], key=lambda m: (m != "/", -len(m))):
+            fmt.run(["umount", "--", point])
+        for entry in report["mappings"].get(device_name, []):
+            target = _mapping_target(device_name, serial, entry)
+            fmt.run(["dmsetup", "remove", target])
+            fmt.run(["udevadm", "settle", "--timeout=10"], check=False)
         if selected["pttype"]:
             fmt.run(["wipefs", "--all", "--", device])
             fmt.run(["udevadm", "settle", "--timeout=10"], check=False)

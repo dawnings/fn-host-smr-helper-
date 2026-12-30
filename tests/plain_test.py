@@ -99,13 +99,16 @@ class PlainTests(unittest.TestCase):
             self.format_mounted()
         self.disk.update(mountpoints=["/vol2"])
         self.listing.append(dict(self.disk, name="sdc", kname="sdc", serial="OTHER"))
-        with self.assertRaisesRegex(ValueError, "共用"):
-            self.format_mounted()
-        self.listing.pop()
-        self.assertFalse(any(cmd[0] == "umount" for cmd in self.log))
-        with self.assertRaisesRegex(ValueError, "仍被占用"):
+        def busy(args, **kwargs):
+            if args[0] == "umount":
+                raise RuntimeError("target is busy")
+            return self.run_fake(args, **kwargs)
+
+        with patch.object(fmt, "run", busy), self.assertRaisesRegex(RuntimeError, "target is busy"):
             self.format_mounted()
         self.assertFalse(any(cmd[0] in ("wipefs", "mkfs.xfs") for cmd in self.log))
+        self.format_mounted()
+        self.assertIn(["mkfs.xfs", "-f", "/dev/sdb"], self.log)
 
     def test_btrfs_shared_uuid_without_second_mountpoint(self):
         self.disk.update(mountpoints=["/vol2"], fstype="btrfs", uuid="shared")
