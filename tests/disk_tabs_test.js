@@ -40,7 +40,8 @@ vm.runInNewContext(app.replace('  init();', `
   assert.match($('#disk-table').innerHTML,/SSD1/);
   assert.doesNotMatch($('#disk-table').innerHTML,/HGST1|dm-4/);
   state.disk=disk;
-  state.ordinaryOptions=Object.keys(PLAIN_LABELS).map(id=>({id,available:true}));
+  state.formatOptions = [...Object.keys(PLAIN_LABELS).map(id=>({id,ordinary:true,available:true})),
+    {id:'xfs-zoned',ordinary:false,available:true}];
   assert.equal(orderedFormatModes().length,4);
   assert.equal(primaryOf(disk,statusOf(disk)).type,'format');
   Object.assign(disk,{blocked:'occupied', mounts:['/vol3'], pttype:'gpt', filesystems:{'/vol3':'btrfs'}});
@@ -60,5 +61,5 @@ vm.runInNewContext(app.replace('  init();', `
   assert.equal(primaryOf(disk,statusOf(disk)).type,'detail');
   assert.equal(actionsOf(statusOf(disk)).join(','),'format');
   state.disk=state.data.disks[0];
-  assert(!formatModes().some(m=>Object.hasOwn(PLAIN_LABELS,m.id)));
+  assert.equal(formatModes().map(m=>m.id).join(','),'xfs-zoned');
 `), {assert, document, location:{pathname:'/app/'}, console});

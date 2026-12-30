@@ -98,11 +98,10 @@ check("F2FS_FEATURES 含 extra_attr",
       "extra_attr" in fi.F2FS_FEATURES, fi.F2FS_FEATURES)
 
 force_src = read("bin/force_initialize.py")
-mkfs_calls = [line for line in force_src.splitlines()
-              if '"mkfs.f2fs"' in line and 'run(' in line]
-check("找到至少两个 mkfs.f2fs 调用点", len(mkfs_calls) >= 2, str(len(mkfs_calls)))
-for call in mkfs_calls:
-    check("mkfs.f2fs 调用带特性参数", "F2FS_FEATURES" in call, call.strip())
+for mode in (fi.F2FS_ZONED, fi.BARE_FSTYPES[fi.FNOS_FSTYPES[fi.FNOS_F2FS]]):
+    command = fi._mkfs_command(mode, "test-device")
+    check("区带 F2FS 命令带特性参数", "-m" in command and fi.F2FS_FEATURES in command, repr(command))
+check("普通 F2FS 不带区带参数", "-m" not in fi._mkfs_command("f2fs", "test-device"))
 
 print()
 print("== 挂载调用点不得把 dict 当字符串 ==")

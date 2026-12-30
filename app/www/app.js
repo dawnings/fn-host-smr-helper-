@@ -186,67 +186,6 @@
     'fnos-release': '拆回裸盘'
   };
 
-  // 兜底文案：只在 api/format-options 读不到时使用。这时四种模式全部置灰并写明
-  // 原因，弹窗仍然能解释清楚，而不是空白一片。
-  const FALLBACK_FORMAT_MODES = [
-    {
-      id: 'xfs-zoned', label: 'XFS（zoned）',
-      desc: '裸盘 XFS，挂到 /vol00。',
-      perf: '影视库、备份、大文件长期存放，可反复增删。不需要飞牛共享时选它。',
-      warning: '飞牛 App 和共享看不到这个目录。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'btrfs-zoned', label: 'Btrfs（zoned）',
-      desc: '裸盘 btrfs，挂到 /vol00。',
-      perf: '只写不删的长期归档，比如监控录像、素材入库。',
-      warning: '填到约 65% 后再删会死锁，只能重新格式化。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'zonefs', label: 'zonefs',
-      desc: '每个区带是一个只能追加写的文件。',
-      perf: '写一次、读很多的固定归档。',
-      warning: '不能删文件，容量只有 128.7 GiB。不适合日常使用。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'f2fs-zoned', label: 'F2FS（zoned）',
-      desc: '裸盘 F2FS，LFS 模式，挂到 /vol00。',
-      perf: '照片、文档、代码这类大量小文件。',
-      warning: '在 14T 的 HC620 上预占约 190 GB；飞牛 App 和共享看不到这个目录。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'native', label: '飞牛原生空间（BTRFS）',
-      desc: 'dm-zoned + LVM + Btrfs。飞牛建成这个结构。',
-      perf: '要团队空间、又会反复删改的库。',
-      warning: '写入慢，大文件复制明显变慢。只建议给已有旧卷继续用。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'fnos-xfs', label: '飞牛原生空间（XFS）',
-      desc: 'dm-linear + XFS，飞牛里显示为 /vol<N>，硬盘页认成员盘。',
-      perf: '影视库、备份、大文件长期存放，可反复增删。新盘首选。',
-      warning: '建不了团队空间，也设不了容量限额。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'fnos-f2fs', label: '飞牛原生空间（F2FS）',
-      desc: 'dm-linear + F2FS，飞牛里显示为 /vol<N>。',
-      perf: '照片、文档、代码这类大量小文件。',
-      warning: '建不了团队空间和容量限额；在 14T 的 HC620 上预占约 190 GB。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    },
-    {
-      id: 'fnos-btrfs', label: '飞牛原生空间（BTRFS 区带）',
-      desc: 'dm-linear + btrfs 建在区带上，飞牛里显示为 /vol<N>。',
-      perf: '要团队空间或容量限额、且以写入为主的卷，比如监控、素材入库。',
-      warning: '填到约 65% 后再删会死锁。会反复增删请改用飞牛原生空间（BTRFS）。',
-      available: false, reason: '没能读到本机的格式化能力，请刷新页面重试。',
-    }
-  ];
-
   const ACTION_LABELS = {
     identify: '手动识别',
     'identify-force': '强制识别',
@@ -289,12 +228,10 @@
     linkError: '',
     linkDraft: null,
     diskKind: 'hm',
-    ordinaryOptions: [],
     formatOptions: null,
     formatError: '',
     formatMode: '',
     formatTab: 'external',
-    formatRecommended: DEFAULT_FORMAT_MODE,
     /* 能「恢复为飞牛空间」的盘：serial -> {mode, fstype}。重装系统后靠它认出
        哪些盘上有文件系统却还没登记，避免把有数据的盘显示成「未格式化」。 */
     adoptCandidates: {}
@@ -617,7 +554,7 @@
     finally { endBusy(); }
   }
 
-  function isZonedMode(mode) {
+  function isExternalFilesystem(mode) {
     if (Object.hasOwn(PLAIN_LABELS, mode)) return true;
     return ZONED_MODES.indexOf(mode) >= 0;
   }
@@ -628,7 +565,7 @@
   }
 
   function isExternalMode(mode) {
-    return mode === 'external' || isZonedMode(mode);
+    return mode === 'external' || isExternalFilesystem(mode);
   }
 
   function isKnownMode(mode) {
@@ -680,7 +617,7 @@
   function mountsOf(disk, volume) {
     /* 外置卷和飞牛原生空间的挂载点由本应用/开机服务维护，以 volumes.json 的
        复核结果为准：后端只认识 dm-zoned + LVM，看不到这两类卷的挂载。 */
-    if (volume && (isZonedMode(volume.mode) || isFnosMode(volume.mode))) {
+    if (volume && (isExternalFilesystem(volume.mode) || isFnosMode(volume.mode))) {
       const mounted = volume.mounted === true || volume.state === 'mounted';
       return mounted && volume.mountpoint ? [String(volume.mountpoint)] : [];
     }
@@ -695,7 +632,7 @@
   function statusFamily(status) {
     if (status.mode === 'native') return 'native';
     if (isFnosMode(status.mode)) return 'fnos';
-    if (isZonedMode(status.mode)) return 'zoned';
+    if (isExternalFilesystem(status.mode)) return 'zoned';
     if (status.dmMode) return 'external';
     return 'any';
   }
@@ -742,7 +679,7 @@
     const record = recordOf(disk);
     const volume = volumeRecordOf(disk);
     const mode = modeOf(disk, record, volume);
-    const bare = isZonedMode(mode);
+    const bare = isExternalFilesystem(mode);
     const fnos = isFnosMode(mode);
     const mounts = mountsOf(disk, volume);
     const base = {
@@ -1624,7 +1561,7 @@
     if (!['mount', 'activate'].includes(type)) return;
     const status = statusOf(disk);
     /* 裸 zoned 和 fnos-xfs 都由本应用自己挂载，不走后端的 mount 动作。 */
-    if (type === 'mount' && (isZonedMode(status.mode) || isFnosMode(status.mode))) {
+    if (type === 'mount' && (isExternalFilesystem(status.mode) || isFnosMode(status.mode))) {
       return mountZonedVolume(disk, 'mount');
     }
     return act({ action: type, serial: disk.serial });
@@ -1651,7 +1588,7 @@
       const disk = findDisk(serial);
       if (!disk) return { verified: false, reason: '硬盘已经不在设备列表中，无法核实挂载状态。' };
       const status = statusOf(disk);
-      if (isZonedMode(status.mode)) {
+      if (isExternalFilesystem(status.mode)) {
         const volume = status.volumeRecord;
         if (!state.automountError && volume && volume.mounted === false && volume.state !== 'mounted' && !status.mounts.length) {
           return { verified: true, status: status };
@@ -1702,7 +1639,7 @@
     let result = null;
     let requestError = null;
     try {
-      if (isZonedMode(status.mode)) {
+      if (isExternalFilesystem(status.mode)) {
         result = await postJSON('api/format-mount', { serial: disk.serial, action: 'unmount' });
       } else {
         result = await postJSON('api/action', { action: 'unmount', serial: disk.serial });
@@ -2445,9 +2382,12 @@
   }
 
   function formatModes() {
-    if (state.disk?.ordinary) return state.ordinaryOptions;
-    return Array.isArray(state.formatOptions) && state.formatOptions.length
-      ? state.formatOptions : FALLBACK_FORMAT_MODES;
+    const ordinary = !!state.disk?.ordinary;
+    return (state.formatOptions || []).filter(item => !!item.ordinary === ordinary);
+  }
+
+  function recommendedMode() {
+    return formatModes().find(item => item.recommended)?.id || DEFAULT_FORMAT_MODE;
   }
 
   function formatModeInfo(mode) {
@@ -2468,21 +2408,17 @@
       return info && info.available !== false ? mode : '';
     };
     const firstUsable = orderedFormatModes().find(item => item.available !== false);
-    return usable(preferred) || usable(state.formatRecommended) ||
-      usable(DEFAULT_FORMAT_MODE) || (firstUsable ? firstUsable.id : '');
+    return usable(preferred) || usable(recommendedMode()) || (firstUsable ? firstUsable.id : '');
   }
 
   async function loadFormatOptions() {
     try {
       const data = await apiFetch('api/format-options', { cache: 'no-store' });
       const modes = data && Array.isArray(data.modes) ? data.modes : [];
-      state.ordinaryOptions = data.ordinary || [];
-      state.formatOptions = modes.length ? modes : FALLBACK_FORMAT_MODES;
-      state.formatRecommended = (data && data.recommended) || DEFAULT_FORMAT_MODE;
+      state.formatOptions = modes;
       state.formatError = (data && data.error) || '';
     } catch (error) {
-      state.ordinaryOptions = [];
-      state.formatOptions = FALLBACK_FORMAT_MODES;
+      state.formatOptions = [];
       state.formatError = error.message;
     }
     const current = formatModeInfo(state.formatMode);
@@ -2494,19 +2430,19 @@
   }
 
   function ensureFormatOptions() {
-    if (state.formatOptions && (!state.disk?.ordinary || state.ordinaryOptions.length)) return;
-    loadFormatOptions().catch(() => {
-      /* 已退回内置文案，界面不会空白 */
-    });
+    if (!state.formatError && formatModes().length) return;
+    loadFormatOptions();
   }
 
   function renderFormatModes() {
     const box = $('#format-modes');
     if (!box) return;
-    const recommended = state.disk?.ordinary ? 'ext4' : state.formatRecommended || DEFAULT_FORMAT_MODE;
+    const recommended = recommendedMode();
     const locationTabs = $('#format-dialog .format-tabs');
-    if (locationTabs) locationTabs.style.display = state.disk?.ordinary ? 'none' : '';
     const all = orderedFormatModes();
+    const tabs = new Set(all.map(item => formatTabOf(item.id)));
+    if (locationTabs) locationTabs.style.display = tabs.size > 1 ? '' : 'none';
+    if (tabs.size && !tabs.has(state.formatTab)) state.formatTab = formatTabOf(state.formatMode);
     // tab 只影响展示；已选模式若不在当前 tab，自动落到该 tab 的推荐项。
     const visible = all.filter(item => formatTabOf(item.id) === state.formatTab);
     if (visible.length && !visible.some(item => item.id === state.formatMode)) {
@@ -2542,11 +2478,11 @@
     }).join('');
     const note = $('#format-modes-note');
     if (note) {
-      if (state.disk?.ordinary && !state.ordinaryOptions.length) note.textContent = '正在检查普通盘格式化工具，请稍后重试。';
+      if (!state.formatOptions) note.textContent = '正在读取格式化选项…';
       else if (state.formatError) note.textContent = '没能读到本机的格式化能力：' + state.formatError;
       else if (!state.formatMode) note.textContent = '没有可用的格式化方式，请先到设置页补齐依赖。';
       else if (isFnosMode(state.formatMode)) {
-        note.textContent = '飞牛原生空间（XFS）会挂到 /vol<id>，显示在飞牛「存储空间管理」里；重启后由本应用的自动挂载服务重建 dm 映射。';
+        note.textContent = '飞牛原生空间会挂到 /vol<id>，显示在飞牛「存储空间管理」里；重启后由本应用的自动挂载服务重建 dm 映射。';
       } else note.textContent = '外置盘会挂载到 /vol00/<型号>_<序列号>。';
     }
   }
@@ -2562,7 +2498,7 @@
   function syncFormatMode() {
     const submit = $('#format-submit');
     if (!submit) return;
-    const short = PLAIN_LABELS[state.formatMode] || FORMAT_MODE_SHORT[state.formatMode];
+    const short = FORMAT_MODE_SHORT[state.formatMode] || formatModeInfo(state.formatMode)?.label;
     submit.textContent = short ? '清空并格式化为 ' + short : '清空并格式化';
     const info = formatModeInfo(state.formatMode);
     submit.title = info && info.label ? info.label : '';
@@ -2570,7 +2506,7 @@
     // fnos-xfs 挂到 /vol<n>，两者的目录名都不由这里决定。
     const field = $('#format-mount-field');
     if (field) {
-      const external = isZonedMode(state.formatMode);
+      const external = isExternalFilesystem(state.formatMode);
       field.hidden = !external;
       const input = $('#format-mount-name');
       if (input && !external) input.value = '';
@@ -2597,17 +2533,17 @@
     if (target && mounts.length) {
       target.textContent += ' · 确认后先卸载 ' + mounts.join('、') + '，再清空整盘。卸载失败将停止。';
     }
-    if (target && disk.ordinary && disk.blocked) {
+    if (target && disk.blocked) {
       target.textContent += ' 整盘格式化可能导致系统无法启动或整个阵列丢失。';
     }
-    if (target && (!disk.ordinary || state.automount?.mappings?.[disk.name]?.length)) {
+    if (target && state.automount?.mappings?.[disk.name]?.length) {
       target.textContent += ' 单盘 linear 或 zoned 映射会一并删除。';
-      if (!disk.ordinary && mounts.some(m => /^\/vol[1-9]\d*$/.test(m))) {
-        target.textContent += ' 请先解除未由本应用管理的飞牛空间登记。';
-      }
+    }
+    if (target && mounts.some(m => /^\/vol[1-9]\d*$/.test(m))) {
+      target.textContent += ' 请先解除未由本应用管理的飞牛空间登记。';
     }
     // 预设优先（表格/详情页入口），否则沿用这块盘现有的模式，最后用推荐项。
-    const wanted = preset || statusOf(disk).mode || (disk.ordinary ? 'ext4' : '');
+    const wanted = preset || statusOf(disk).mode || recommendedMode();
     // 这块盘现在是什么用途，就打开对应的 tab：飞牛空间开飞牛空间的分页，
     // 裸盘开外置存储的分页。用户不用先想清楚再找。
     state.formatTab = formatTabOf(pickFormatMode(wanted));

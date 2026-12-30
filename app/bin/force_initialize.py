@@ -1,28 +1,4 @@
-"""Initialize the exact Host-SMR device selected and confirmed in the UI.
-
-Five formatting modes, all starting from the same confirmed device:
-
-  native       dm-zoned + LVM + Btrfs, handed to fnOS as a storage pool.
-  btrfs-zoned  mkfs.btrfs -d single -m single straight on the zones.
-  zonefs       mkzonefs straight on the zones (append-only archive).
-  xfs-zoned    mkfs.xfs straight on the zones: metadata lives in the
-               conventional zones, data in the sequential zones.
-  fnos-xfs     one plain dm-linear mapping over the whole device, mkfs.xfs on
-               it, and a row in fnOS's own mount table: fnOS shows it as a
-               native storage space and mounts it, but the filesystem is XFS
-               instead of Btrfs.
-
-The three "zoned" modes deliberately skip dm-zoned: its random-zone garbage
-collection is what makes large copies crawl, so a bare filesystem on the
-host-managed device is simpler and much faster.  Only native keeps the mapping,
-because fnOS mounts and manages that volume itself through LVM.  fnos-xfs also
-keeps a mapping, but a trivial one: a single linear target, no LVM and no
-garbage collection, so the disk performs like a bare XFS filesystem.
-
-"external" is the mode name the page used before this change.  It is accepted
-as an alias for btrfs-zoned, because dm-zoned is exactly what the alias was
-hiding: an old client must not silently get the slow path again.
-"""
+"""Whole-disk formatting for external volumes and fnOS storage spaces."""
 
 import fcntl
 import json
@@ -49,8 +25,6 @@ FNOS_BTRFS = "fnos-btrfs"
 F2FS_ZONED = "f2fs-zoned"
 # fnOS 存储空间：dm-linear + 一个能当 btrfs 用的文件系统。
 FNOS_MODES = (FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
-MODES = (NATIVE, BTRFS_ZONED, ZONEFS, XFS_ZONED, F2FS_ZONED,
-         FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
 ALIASES = {"external": BTRFS_ZONED}
 RECOMMENDED = XFS_ZONED
 
@@ -72,8 +46,7 @@ BARE_MOUNT_OPTIONS = {XFS_ZONED: "max_open_zones=128",
 # Reverse map used when a volume already exists on disk and has to be adopted
 # rather than formatted: the probed filesystem says which mode it must be.
 BARE_FSTYPES = {fstype: mode for mode, fstype in MOUNT_TYPES.items()}
-PLAIN_TYPES = ("ext4", "xfs", "btrfs", "f2fs")
-MOUNT_TYPES.update({fs: fs for fs in PLAIN_TYPES})
+
 
 # External volumes are mounted under /vol00/<model>_<serial>. Module level
 # paths keep the mount point and the lock testable without a real /vol00.
@@ -83,6 +56,14 @@ LOCK_PATH = "/run/smr-manager.lock"
 # One source of truth for the API and the page: the gateway forwards these
 # fields verbatim and the dialog renders them, so the wording cannot drift.
 MODE_INFO = {
+    **{fs: {"ordinary": True, "label": label, "tool": "mkfs." + fs,
+            "desc": desc, "perf": "", "warning": ""}
+       for fs, label, desc in (
+           ("ext4", "EXT4", "通用文件存储"),
+           ("xfs", "XFS", "大文件和媒体库"),
+           ("btrfs", "Btrfs", "写时复制与数据校验"),
+           ("f2fs", "F2FS", "面向闪存设备"),
+       )},
     NATIVE: {
         "label": "飞牛原生空间（BTRFS）",
         "tool": "dmzadm",
@@ -141,9 +122,15 @@ MODE_INFO = {
     },
 }
 
+PLAIN_TYPES = tuple(mode for mode, info in MODE_INFO.items() if info.get("ordinary"))
+HM_MODES = tuple(mode for mode in MODE_INFO if mode not in PLAIN_TYPES)
+MODES = HM_MODES + PLAIN_TYPES
+MOUNT_TYPES.update({fs: fs for fs in PLAIN_TYPES})
+
 # Tools are probed, never built.  xfs zoned support (zoned=1 in mkfs.xfs) is
 # what needs xfsprogs >= 6.15; btrfs has supported zoned devices since 5.12.
 TOOL_FLAGS = {
+    "mkfs.ext4": ("-V",),
     "mkfs.xfs": ("-V", "--version"),
     "mkfs.btrfs": ("--version", "-V"),
     "mkzonefs": ("--version",),
@@ -175,17 +162,137 @@ def _walk(blocks):
         yield from _walk(block.get("children") or [])
 
 
-def _selected_device(name, serial):
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9]+", name):
-        raise ValueError("所选设备路径无效，请刷新硬盘列表。")
-    device = f"/dev/{name}"
-    listing = json.loads(run(["lsblk", "-J", "-b", "-o", "NAME,TYPE,SERIAL,ZONED", device]).stdout)
-    matches = [item for item in listing.get("blockdevices", [])
-               if item.get("type") == "disk" and item.get("name") == name
-               and (item.get("serial") or "").strip() == serial]
-    if len(matches) != 1 or matches[0].get("zoned") != "host-managed":
-        raise ValueError("所选设备与确认的序列号不匹配，请刷新列表后重试。")
-    return device
+SYS_BLOCK = Path("/sys/class/block")
+COLUMNS = "NAME,KNAME,TYPE,SIZE,RO,MODEL,SERIAL,ZONED,FSTYPE,MOUNTPOINTS,PTTYPE,UUID"
+
+
+def lock_path(var):
+    return LOCK_PATH
+
+
+def inventory(include_hm=False):
+    report = json.loads(run(["lsblk", "-J", "-b", "-o", COLUMNS], timeout=15).stdout)
+    disks = []
+    mappings = {}
+    owners = {}
+    btrfs_members = {}
+    for physical in report["blockdevices"]:
+        if physical["type"] == "disk":
+            for node in _walk([physical]):
+                if node.get("fstype") == "btrfs" and node.get("uuid"):
+                    btrfs_members.setdefault(node["uuid"], set()).add(physical["kname"])
+                for point in node.get("mountpoints") or []:
+                    if point:
+                        owners.setdefault(point, set()).add(physical["kname"])
+    for disk in report["blockdevices"]:
+        name = disk["kname"]
+        if disk["type"] != "disk" or not re.fullmatch(r"sd[a-z]+|nvme[0-9]+n[0-9]+", name):
+            continue
+        serial = (disk.get("serial") or "").strip()
+        descendants = list(_walk(disk.get("children") or []))
+        mounts = sorted({m for dev in [disk, *descendants]
+                         for m in dev.get("mountpoints") or [] if m})
+        filesystems = {m: dev["fstype"] for dev in [disk, *descendants]
+                       if dev.get("fstype") for m in dev.get("mountpoints") or [] if m}
+        mapped = [dev for dev in descendants if dev["type"] != "part"]
+        if serial:
+            for dev in disk.get("children") or []:
+                if re.fullmatch(r"dm-\d+", dev["kname"]) and dev["type"] in ("dm", "linear", "zoned"):
+                    mappings.setdefault(name, []).append({
+                        "kernel": dev["kname"], "name": dev["name"],
+                        "mounted": bool(mounts or dev.get("children"))})
+        hm = disk.get("zoned") == "host-managed"
+        if disk.get("zoned") not in ("none", "host-aware") and not (include_hm and hm):
+            continue
+        reason = ""
+        if disk.get("ro") or not disk.get("size"):
+            reason = "设备只读或介质未就绪。"
+        elif not serial:
+            reason = "设备未提供序列号，无法确认整盘格式化目标。"
+        elif any(m in ("/", "/boot", "/boot/efi", "/usr", "/var", "/etc") for m in mounts):
+            reason = "系统盘正在使用，请从其他系统启动后离线处理。"
+        elif any(len(owners[m]) > 1 for m in mounts) or any(
+                len(btrfs_members.get(d.get("uuid"), ())) > 1 for d in [disk, *descendants]):
+            reason = "多块硬盘共用此存储空间，请先在存储管理中释放该盘，再刷新。"
+        elif (mapped and not (hm and len(mapped) == 1 and mappings.get(name))) or any(d.get("fstype") in ("linux_raid_member", "LVM2_member", "zfs_member", "swap", "crypto_LUKS")
+                           for d in [disk, *descendants]):
+            reason = "请先释放映射、阵列、交换空间或卷组占用，再刷新。"
+        protected = bool(reason)
+        disks.append({"ordinary": not hm, "name": name, "id": "/dev/" + name, "serial": serial,
+                      "model": disk.get("model") or name, "size": disk.get("size") or 0,
+                      "mounts": mounts, "fstype": disk.get("fstype") or "",
+                      "pttype": disk.get("pttype") or "", "filesystems": filesystems,
+                      "blocked": reason, "protectedUse": protected, "upper": [d["kname"] for d in mapped],
+                      "format": "unmapped", "busy": bool(reason or mounts)})
+    for item in disks:
+        duplicate = sum(d.get("type") == "disk" and (d.get("serial") or "").strip() == item["serial"]
+                        for d in report["blockdevices"]) > 1
+        if duplicate:
+            item["blocked"] = "序列号重复，无法唯一识别硬盘。"
+        if not item["serial"] or duplicate:
+            item["rowKey"] = "device:" + item["name"]
+    return {"ordinary": [d for d in disks if d["ordinary"]], "mappings": mappings,
+            "hm": [d for d in disks if not d["ordinary"]]}
+
+
+def remove_mapping(var, payload):
+    name = payload.get("device")
+    serial = payload.get("serial")
+    with open(lock_path(var), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not serial or not isinstance(name, str):
+            raise ValueError("请选择物理盘。")
+        rows = inventory()["mappings"].get(name, [])
+        entry = next((r for r in rows if r["kernel"] == payload.get("kernel")
+                      and r["name"] == payload.get("mapping")), None)
+        if not entry or entry["mounted"]:
+            raise ValueError("映射已变化或仍在使用，请卸载后刷新。")
+        target = _mapping_target(name, serial, entry)
+        run(["dmsetup", "remove", target])
+        return {"message": "已删除当前映射，未清除磁盘数据和卷记录。"}
+
+
+def _mapping_target(name, serial, entry):
+    path = SYS_BLOCK / entry["kernel"]
+    if {p.name for p in (path / "slaves").iterdir()} != {name}:
+        raise ValueError("只能删除当前单盘的直接映射。")
+    if run(["lsblk", "-dn", "-o", "SERIAL", "/dev/" + name]).stdout.strip() != serial:
+        raise ValueError("物理盘已变化，请刷新。")
+    target = "/dev/" + entry["kernel"]
+    lines = run(["dmsetup", "status", "--noflush", target]).stdout.splitlines()
+    if not lines or any(len(line.split()) < 3 or line.split()[2] not in ("linear", "zoned") for line in lines):
+        raise ValueError("仅支持删除 linear 或 zoned 映射。")
+    return target
+
+
+def prepare_format(name, serial, mode, confirmed_mounts):
+    """Release exactly the confirmed target, while holding the formatting lock."""
+    report = inventory(include_hm=True)
+    disk = next((d for d in report["ordinary"] + report["hm"]
+                 if d["name"] == name and d["serial"] == serial), None)
+    if not disk or disk.get("rowKey"):
+        raise ValueError(disk["blocked"] if disk else "所选设备与确认的序列号不匹配，请刷新。")
+    if disk["ordinary"] != (mode in PLAIN_TYPES):
+        raise ValueError("格式化模式与硬盘类型不匹配，请刷新后重新选择。")
+    mounts = disk["mounts"]
+    if sorted(confirmed_mounts or []) != mounts:
+        raise ValueError("挂载点已变化，请刷新后重新确认。")
+
+    mappings = report["mappings"].get(name, [])
+    for entry in mappings:
+        _mapping_target(name, serial, entry)
+    for point in sorted(mounts, key=lambda m: (m != "/", -len(m))):
+        run(["umount", "--", point])
+    for entry in mappings:
+        if entry["name"] == "SMR_" + serial and len(disk["upper"]) > 1:
+            _stop_old_volume(entry["name"])
+        target = _mapping_target(name, serial, entry)
+        run(["dmsetup", "remove", target])
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+    if disk["pttype"]:
+        run(["wipefs", "--all", "--", disk["id"]])
+        run(["udevadm", "settle", "--timeout=10"], check=False)
+    return disk
 
 
 def _mountpoints(device):
@@ -272,7 +379,7 @@ def normalize_mode(mode):
         raise ValueError("请选择格式化用途。")
     value = mode.strip()
     value = ALIASES.get(value, value)
-    if value not in MODES and value not in PLAIN_TYPES:
+    if value not in MODES:
         raise ValueError("请选择格式化用途。")
     return value
 
@@ -382,7 +489,7 @@ def format_options(tools=None, module_available=None):
             tool_path = found.get("path") or ""
             version = found.get("version")
             version_text = _version_text(version)
-            minimum = MIN_VERSIONS.get(info["tool"])
+            minimum = None if mode in PLAIN_TYPES else MIN_VERSIONS.get(info["tool"])
             if not tool_path:
                 available = False
                 reason = ("缺少 {}。可在设置页「一键补齐依赖」里自动安装，"
@@ -397,7 +504,8 @@ def format_options(tools=None, module_available=None):
                     available = False
                     reason = subscriber
         modes.append({
-            "id": mode,
+            "id": mode, "ordinary": mode in PLAIN_TYPES,
+            "recommended": mode in (RECOMMENDED, "ext4"),
             "label": info["label"],
             "desc": info["desc"],
             "perf": info["perf"],
@@ -436,15 +544,6 @@ def _dm_mapped(dm):
     return result.returncode == 0
 
 
-def _drop_dm_zoning(device, dm, root):
-    """Remove the dm-zoned layer so the bare zoned device can be formatted."""
-    _stop_old_volume(dm)
-    if _dm_mapped(dm):
-        run(["dmsetup", "remove", "--", dm], check=False)
-        run(["udevadm", "settle", "--timeout=10"], check=False)
-    run([str(Path(root) / "compat" / "dmzadm"), "--stop", device], check=False)
-
-
 def _label(model, serial):
     return re.sub(r"[^A-Za-z0-9_.+-]+", "_", model or "").strip("_.")[:64] or serial
 
@@ -480,7 +579,7 @@ def _format_native(device, serial, model, mode, dm, root):
         run(["vgcreate", vg, mapper])
         run(["lvcreate", "--yes", "-l", "100%FREE", "-n", "0", vg])
         target = f"/dev/{vg}/0"
-    run(["mkfs.btrfs", "-f", "-L", _label(model, serial), target], timeout=1800)
+    run(_mkfs_command("btrfs", target, _label(model, serial)), timeout=1800)
     fs_uuid = _read_uuid(target, NATIVE)
     record = {"serial": serial, "id": _disk_id(device), "dm": dm,
               "uuid": fs_uuid, "mode": NATIVE}
@@ -489,32 +588,30 @@ def _format_native(device, serial, model, mode, dm, root):
     return record, fs_uuid
 
 
-def _format_zoned(device, serial, model, mode, dm, root):
-    """Format the bare zoned device, skipping dm-zoned entirely."""
-    _assert_idle(device)
-    _drop_dm_zoning(device, dm, root)
-    # by-id path, so the filesystem and its mount survive a reboot with a
-    # different /dev/sdX assignment.
+def _mkfs_command(mode, target, label=""):
+    """Only zoned layouts need special filesystem geometry or feature flags."""
+    tool = MODE_INFO[mode]["tool"]
+    args = ["-F" if mode == "ext4" else "-f"]
+    if mode == F2FS_ZONED:
+        args = ["-m", "-f", "-O", F2FS_FEATURES]
+    elif mode == BTRFS_ZONED:
+        args += ["-d", "single", "-m", "single"]
+    if label and tool == "mkfs.btrfs":
+        args += ["-L", label]
+    return [_find_tool(tool) or tool, *args, target]
+
+
+def _format_external(device, serial, model, mode, dm):
     target = _disk_id(device)
-    _assert_idle(device)
-    if mode == BTRFS_ZONED:
-        run(["mkfs.btrfs", "-f", "-d", "single", "-m", "single",
-             "-L", _label(model, serial), target], timeout=1800)
-    elif mode == ZONEFS:
-        run(["mkzonefs", "-f", target], timeout=1800)
-    elif mode == XFS_ZONED:
-        run(["mkfs.xfs", "-f", target], timeout=1800)
-    elif mode == F2FS_ZONED:
-        # -m is what makes mkfs.f2fs write zoned metadata; without it the
-        # format is refused on a host-managed device.
-        run(["mkfs.f2fs", "-m", "-f", "-O", F2FS_FEATURES, target], timeout=1800)
-    else:
-        raise ValueError("请选择格式化用途。")
+    record = {"serial": serial, "id": target, "mode": mode}
+    label = _label(model, serial) if mode not in PLAIN_TYPES else ""
+    run(_mkfs_command(mode, target, label), timeout=1800)
     run(["udevadm", "settle", "--timeout=10"], check=False)
     fs_uuid = _read_uuid(target, mode)
-    record = {"serial": serial, "id": target, "uuid": fs_uuid or target,
-              "mode": mode}
-    return record, fs_uuid
+    record["uuid"] = fs_uuid or target
+    if mode in PLAIN_TYPES:
+        record["id"] = "/dev/disk/by-uuid/" + fs_uuid
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -1128,17 +1225,8 @@ def _format_fnos_space(device, serial, model, var, mode=FNOS_XFS):
                 "dm 映射建好后区带信息不对（/sys/block/{}/queue/zoned = {}），已回滚。"
                 .format(kernel_name, zoned))
 
-        if mode == FNOS_F2FS:
-            # -m 是"按区带布局"，缺了它 mkfs.f2fs 会拒绝 host-managed 设备。
-            run(["mkfs.f2fs", "-m", "-f", "-O", F2FS_FEATURES, mapper], timeout=1800)
-        elif mode == FNOS_BTRFS:
-            # 区带 btrfs 必须 -d single -m single：区带上不能做 RAID，也不能让
-            # 元数据跨区带随意布局。mkfs.btrfs 会自动识别 host-managed 设备并
-            # 打开 zoned 特性（实测 Incompat features 里出现 zoned）。
-            run(["mkfs.btrfs", "-f", "-d", "single", "-m", "single", mapper],
-                timeout=1800)
-        else:
-            run(["mkfs.xfs", "-f", mapper], timeout=1800)
+        layout = BARE_FSTYPES[FNOS_FSTYPES[mode]]
+        run(_mkfs_command(layout, mapper), timeout=1800)
         run(["udevadm", "settle", "--timeout=10"], check=False)
         fstype = (run(["blkid", "-o", "value", "-s", "TYPE", mapper],
                       check=False).stdout or "").strip()
@@ -1905,6 +1993,8 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
                mount_name=None, confirmed_mounts=None):
     if not isinstance(serial, str) or not serial or confirm != serial:
         raise ValueError("请准确输入所选硬盘的完整序列号。")
+    if "/" in serial or serial in (".", ".."):
+        raise ValueError("当前序列号无法用作挂载目录名。")
     mode = normalize_mode(mode)
     choice = {item["id"]: item for item in format_options()["modes"]}.get(mode)
     if choice is None:
@@ -1914,12 +2004,11 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
     dm = f"SMR_{serial}"
     var, root = Path(var), Path(root)
 
-    with open(LOCK_PATH, "a") as lock:
+    with open(lock_path(var), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        import plain
-        device = _selected_device(device_name, serial)
-        plain.prepare_hm(device_name, serial, confirmed_mounts)
-        if mode not in FNOS_MODES:
+        selected = prepare_format(device_name, serial, mode, confirmed_mounts)
+        device, model = selected["id"], selected["model"]
+        if mode in HM_MODES and mode not in FNOS_MODES:
             entry = _volumes_for_ownership(var).get(serial)
             if _record_mode(entry) in FNOS_MODES:
                 _delete_mount_row(var, serial, entry)
@@ -1933,7 +2022,7 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
                 record, fs_uuid, rollback = _format_fnos_space(
                     device, serial, model, var, mode)
             else:
-                record, fs_uuid = _format_zoned(device, serial, model, mode, dm, root)
+                record = _format_external(device, serial, model, mode, dm)
             if mode in FNOS_MODES:
                 # A fnOS storage space is not a /vol00 volume, and the compiled
                 # backend must not keep its own registration for this disk.
@@ -1950,7 +2039,8 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
                            "（映射 {}）。").format(
                                serial, record["mountpoint"], record["dm"])
             else:
-                _save_record(var, record)
+                if mode in HM_MODES:
+                    _save_record(var, record)
                 message = f"已按所选设备重建 {serial} 的存储。"
                 if mode != NATIVE:
                     mountpoint = _mount_external(record, model, serial, mount_name)
