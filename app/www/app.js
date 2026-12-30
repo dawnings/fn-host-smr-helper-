@@ -540,13 +540,19 @@
     return (data?.disks || []).filter(d => !/^dm-\d+$/.test(d.name));
   }
 
+  function mountedUsage(mounts) {
+    const spaces = mounts.filter(m => /^\/vol[1-9]\d*$/.test(m));
+    const purposes = spaces.map(m => '存储空间 ' + m.slice(4));
+    if (mounts.includes('/')) purposes.unshift('系统盘');
+    if (mounts.some(m => m.startsWith('/vol00/'))) purposes.push('外置卷');
+    return { purpose: purposes.join(' / '), location: spaces.join('、') };
+  }
+
   function ordinaryView(disk) {
     const volume = disk.rowKey ? null : volumeRecordOf(disk);
     const mode = Object.hasOwn(PLAIN_LABELS, volume?.mode) ? volume.mode : '';
     const mounts = disk.mounts || [];
-    const spaces = mounts.filter(m => /^\/vol[1-9]\d*$/.test(m));
-    const purposes = spaces.map(m => '存储空间 ' + m.slice(4));
-    if (mounts.includes('/')) purposes.unshift('系统盘');
+    const usage = mountedUsage(mounts);
     const fs = mounts.length ? mounts.map(m => {
       const type = disk.filesystems?.[m];
       const label = PLAIN_LABELS[type] || type || '未检测到';
@@ -554,8 +560,8 @@
     }).join('、') : PLAIN_LABELS[disk.fstype] || disk.fstype || PLAIN_LABELS[mode] || '未检测到';
     const managed = !!mode && (!mounts.length || (mounts.length === 1 && mounts[0] === volume.mountpoint));
     const view = {
-      mode, mounts, fileSystem: fs, location: spaces.length ? spaces.join('、') : '',
-      purpose: purposes.join(' / ') || (managed ? '外置卷' : mounts.length ? '数据盘' : disk.pttype ? '已分区' : '普通盘'), managed, volumeRecord: volume,
+      mode, mounts, fileSystem: fs, location: usage.location,
+      purpose: usage.purpose || (managed ? '外置卷' : mounts.length ? '数据盘' : disk.pttype ? '已分区' : '普通盘'), managed, volumeRecord: volume,
       mountOwner: managed ? '本应用（/vol00 外置卷）' : '未登记',
       label: mounts.length ? '已挂载' : '使用中', key: 'busy', tone: 'muted',
       hint: disk.blocked || '', actions: [], primary: { type: 'detail', label: '查看详情' }
@@ -747,7 +753,8 @@
       dmName: volume && volume.dm ? String(volume.dm) : '',
       spaceId: volume && volume.mount_id !== undefined && volume.mount_id !== null ? String(volume.mount_id) : '',
       mountOwner: mode === 'native' || fnos ? '飞牛存储空间' : '本应用（/vol00 外置卷）',
-      fileSystem: fileSystemLabel(mode), reason: ''
+      purpose: mountedUsage(mounts).purpose || (mounts.length ? '数据盘' : fnos || mode === 'native' ? '飞牛存储空间' : mode ? '外置卷' : '未登记'),
+      fileSystem: mode ? fileSystemLabel(mode) : disk.fstype?.toUpperCase() || '未识别', reason: ''
     };
     const finish = (key, reason) => {
       /* 盘上有文件系统、本应用却没有记录 —— 重装系统后就是这个状态。

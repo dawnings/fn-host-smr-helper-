@@ -17,6 +17,21 @@ vm.runInNewContext(app.replace('  init();', `
   assert.match($('#disk-table').innerHTML,/HGST1/);
   assert.doesNotMatch($('#disk-table').innerHTML,/SSD1|序列号未知/);
   assert.match($('#disk-table').innerHTML,/disabled>删除映射 dm-4/);
+  const systemDisk = state.data.disks[0];
+  systemDisk.fstype = 'f2fs';
+  state.expanded.HGST1 = false;
+  for (const n of [1,2]) {
+    const serial = 'MEDIA' + n;
+    state.data.disks.push({serial, name:'sd' + n, mounts:[], fstype:'xfs'});
+    state.automount.records.push({serial, mode:'xfs-zoned', state:'mounted', mountpoint:'/vol00/media' + n});
+  }
+  renderDiskTable(state.data);
+  const table = $('#disk-table').innerHTML;
+  assert.match(table, /存储空间 5/);
+  assert.equal(table.split('<strong>外置卷</strong>').length, 3);
+  assert(table.includes('/vol00/media1') && table.includes('/vol00/media2'));
+  assert.match(statusOf(systemDisk).fileSystem, /F2FS/);
+  assert.match(statusOf(state.data.disks[2]).fileSystem, /XFS/);
   state.diskKind='ordinary';
   renderDiskTable(state.data);
   assert.match($('#disk-table').innerHTML,/SSD1/);
