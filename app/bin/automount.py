@@ -69,7 +69,8 @@ LOCK_PATH = "/run/smr-manager.lock"
 # force_initialize.MOUNT_TYPES on purpose: this file is the unit's ExecStart and
 # stays a standalone script, so a future refactor there cannot silently break
 # boot mounting.
-MOUNT_TYPES = {"xfs-zoned": "xfs", "btrfs-zoned": "btrfs", "zonefs": "zonefs",
+PLAIN_TYPES = ("ext4", "xfs", "btrfs", "f2fs")
+MOUNT_TYPES = {**{fs: fs for fs in PLAIN_TYPES}, "xfs-zoned": "xfs", "btrfs-zoned": "btrfs", "zonefs": "zonefs",
               "f2fs-zoned": "f2fs"}
 ALIASES = {"external": "btrfs-zoned"}
 NATIVE = "native"
@@ -216,6 +217,14 @@ def records(var):
 # Device and filesystem probing
 # ---------------------------------------------------------------------------
 
+def resolve_record(entry, serial, by_id):
+    if entry.get("mode") not in PLAIN_TYPES:
+        return resolve_device(serial, by_id)
+    link = Path(by_id or BY_ID).parent / "by-uuid" / str(entry.get("uuid", ""))
+    return {"serial": serial, "link": str(link), "device": os.path.realpath(link),
+            "present": bool(entry.get("uuid")) and link.exists()}
+
+
 def resolve_device(serial, by_id=None):
     """Find the stable by-id link for one serial number.
 
@@ -286,7 +295,7 @@ def wait_for_devices(items, timeout=DEFAULT_WAIT, poll=POLL_SECONDS,
     deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
     while True:
         pending = [item["serial"] for item in mountable
-                   if not resolve_device(item["serial"], by_id)["present"]]
+                   if not resolve_record(item["entry"], item["serial"], by_id)["present"]]
         if not pending:
             return []
         remaining = deadline - time.monotonic()
@@ -337,7 +346,7 @@ def inspect(entry, serial, by_id=None, mounts_path=None, run=None):
     # Resolve the by-id link even when the volume is already mounted, so the
     # status view can say which device backs the mount point.  blkid is left
     # out on that path: it is the expensive probe.
-    resolved = resolve_device(serial, by_id)
+    resolved = resolve_record(entry, serial, by_id)
     result["link"] = resolved["link"]
     result["device"] = resolved["device"]
     result["device_exists"] = resolved["present"]

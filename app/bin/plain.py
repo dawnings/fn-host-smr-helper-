@@ -1,0 +1,123 @@
+"""Whole-disk external volumes. Never pass zoned options to a regular disk."""
+import fcntl
+import json
+from pathlib import Path
+import re
+
+import force_initialize as fmt
+
+LABELS = {"ext4": "EXT4", "xfs": "XFS", "btrfs": "Btrfs", "f2fs": "F2FS"}
+DESCRIPTIONS = {"ext4": "通用文件存储", "xfs": "大文件和媒体库",
+                "btrfs": "写时复制与数据校验", "f2fs": "面向闪存设备"}
+SYS_BLOCK = Path("/sys/class/block")
+COLUMNS = "NAME,KNAME,TYPE,SIZE,RO,MODEL,SERIAL,ZONED,FSTYPE,MOUNTPOINTS,PTTYPE"
+
+
+def options():
+    return [{"id": fs, "label": label, "desc": DESCRIPTIONS[fs],
+             "available": bool(fmt._find_tool("mkfs." + fs)),
+             "reason": "缺少 mkfs." + fs + "，请在设置中检查环境。"}
+            for fs, label in LABELS.items()]
+
+
+def lock_path(var):
+    return getattr(fmt, "LOCK_PATH", Path(var) / "smr-manager.lock")
+
+
+def inventory():
+    report = json.loads(fmt.run(["lsblk", "-J", "-b", "-o", COLUMNS], timeout=15).stdout)
+    disks = []
+    mappings = {}
+    for disk in report["blockdevices"]:
+        name = disk["kname"]
+        if disk["type"] != "disk" or not re.fullmatch(r"sd[a-z]+|nvme[0-9]+n[0-9]+", name):
+            continue
+        serial = (disk.get("serial") or "").strip()
+        descendants = list(fmt._walk(disk.get("children") or []))
+        mounts = sorted({m for dev in [disk, *descendants]
+                         for m in dev.get("mountpoints") or [] if m})
+        mapped = [dev for dev in descendants if dev["type"] != "part"]
+        if serial:
+            for dev in disk.get("children") or []:
+                if re.fullmatch(r"dm-\d+", dev["kname"]) and dev["type"] in ("dm", "linear", "zoned"):
+                    mappings.setdefault(name, []).append({
+                        "kernel": dev["kname"], "name": dev["name"],
+                        "mounted": bool(mounts or dev.get("children"))})
+        if disk.get("zoned") not in ("none", "host-aware"):
+            continue
+        reason = ""
+        if disk.get("ro") or not disk.get("size"):
+            reason = "设备只读或介质未就绪。"
+        elif not serial:
+            reason = "设备未提供序列号，无法确认整盘格式化目标。"
+        elif mapped or any(d.get("fstype") in ("linux_raid_member", "LVM2_member", "zfs_member", "swap", "crypto_LUKS")
+                           for d in [disk, *descendants]):
+            reason = "设备已被映射、阵列、交换空间或卷组使用。"
+        protected = bool(reason)
+        if mounts and not reason:
+            reason = "请先卸载已挂载的文件系统。"
+        disks.append({"ordinary": True, "name": name, "id": "/dev/" + name, "serial": serial,
+                      "model": disk.get("model") or name, "size": disk.get("size") or 0,
+                      "mounts": mounts, "fstype": disk.get("fstype") or disk.get("pttype") or "",
+                      "blocked": reason, "protectedUse": protected, "upper": [d["kname"] for d in mapped],
+                      "format": "unmapped", "busy": bool(reason)})
+    for item in disks:
+        duplicate = sum(d.get("type") == "disk" and (d.get("serial") or "").strip() == item["serial"]
+                        for d in report["blockdevices"]) > 1
+        if duplicate:
+            item["blocked"] = "序列号重复，无法唯一识别硬盘。"
+        if not item["serial"] or duplicate:
+            item["rowKey"] = "device:" + item["name"]
+    return {"ordinary": disks, "mappings": mappings}
+
+
+def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=None):
+    if mode not in LABELS or not serial or serial != confirm:
+        raise ValueError("请核对文件系统与完整序列号。")
+    with open(lock_path(var), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        selected = next((d for d in inventory()["ordinary"]
+                         if d["name"] == device_name and d["serial"] == serial), None)
+        if not selected or selected["blocked"]:
+            raise ValueError(selected["blocked"] if selected else "硬盘已变化，请刷新。")
+        device = selected["id"]
+        tool = fmt._find_tool("mkfs." + mode)
+        if not tool:
+            raise ValueError("缺少 mkfs." + mode)
+        if "/" in serial or serial in (".", ".."):
+            raise ValueError("当前序列号无法用作挂载目录名。")
+        fmt._assert_idle(device)
+        fmt.run([tool, "-F" if mode == "ext4" else "-f", device], timeout=1800)
+        fmt.run(["udevadm", "settle", "--timeout=10"], check=False)
+        uuid = fmt._read_uuid(device, mode)
+        record = {"serial": serial, "mode": mode, "uuid": uuid,
+                  "id": "/dev/disk/by-uuid/" + uuid}
+        target = fmt._mount_external(record, selected["model"], serial, mount_name)
+        fmt._save_volume(var, record, target)
+        return {"serial": serial, "mode": mode, "mountpoint": str(target),
+                "message": "已格式化为 {} 并挂载到 {}。".format(LABELS[mode], target)}
+
+
+def remove_mapping(var, payload):
+    name = payload.get("device")
+    serial = payload.get("serial")
+    with open(lock_path(var), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not serial or not isinstance(name, str):
+            raise ValueError("请选择物理盘。")
+        rows = inventory()["mappings"].get(name, [])
+        entry = next((r for r in rows if r["kernel"] == payload.get("kernel")
+                      and r["name"] == payload.get("mapping")), None)
+        if not entry or entry["mounted"]:
+            raise ValueError("映射已变化或仍在使用，请卸载后刷新。")
+        path = SYS_BLOCK / entry["kernel"]
+        if {p.name for p in (path / "slaves").iterdir()} != {name}:
+            raise ValueError("只能删除当前单盘的直接映射。")
+        if fmt.run(["lsblk", "-dn", "-o", "SERIAL", "/dev/" + name]).stdout.strip() != serial:
+            raise ValueError("物理盘已变化，请刷新。")
+        target = "/dev/" + entry["kernel"]
+        lines = fmt.run(["dmsetup", "status", "--noflush", target]).stdout.splitlines()
+        if not lines or any(len(line.split()) < 3 or line.split()[2] not in ("linear", "zoned") for line in lines):
+            raise ValueError("仅支持删除 linear 或 zoned 映射。")
+        fmt.run(["dmsetup", "remove", target])
+        return {"message": "已删除当前映射，未清除磁盘数据和卷记录。"}

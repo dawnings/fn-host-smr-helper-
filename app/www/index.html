@@ -80,11 +80,15 @@
 
   <section id="page-disks" class="page" role="tabpanel" aria-labelledby="tab-disks" hidden>
     <div class="page-heading">
-      <div><h2>硬盘</h2><p class="hint">每块盘只占一行；点展开查看技术参数与全部操作。</p></div>
+      <div><h2>硬盘</h2><p class="hint">切换硬盘类型，展开硬盘查看设备信息和可用操作。</p></div>
       <div class="btn-row">
         <button type="button" class="btn quiet" id="refresh-btn">刷新</button>
         <button type="button" class="btn primary" id="identify-btn">识别新硬盘</button>
       </div>
+    </div>
+    <div class="format-tabs" role="tablist" aria-label="硬盘类型">
+      <button type="button" role="tab" class="format-tab active" data-kind="hm" aria-selected="true" aria-controls="disk-table">HM-SMR</button>
+      <button type="button" role="tab" class="format-tab" data-kind="ordinary" aria-selected="false" aria-controls="disk-table">普通盘</button>
     </div>
     <div class="disk-columns" aria-hidden="true"><span>硬盘</span><span>状态</span><span>容量</span><span>用途 / 位置</span><span>操作</span></div>
     <div id="disk-table" class="disk-list"></div>
@@ -176,6 +180,7 @@
     <p>概览只列要处理的事。每块盘一行，右边那个按钮就是当前该做的操作，技术参数和危险操作收在行内，点开才显示。</p>
 
     <h3>选哪种格式</h3>
+    <p>普通盘可整盘格式化为 EXT4、XFS、Btrfs 或 F2FS，挂载到 /vol00。格式化会清空该盘的所有分区及数据。</p>
     <p>格式化弹窗分两个页签，问的其实是「这块盘归谁管」。飞牛空间会出现在飞牛「存储空间管理」里，能被飞牛 App、共享、权限识别，挂载点是 /vol&lt;N&gt;；外置格式挂到 /vol00，由本应用管理，飞牛看不到。</p>
     <table class="help-table">
       <tr><th>格式</th><th>位置</th><th>适合</th><th>限制</th></tr>

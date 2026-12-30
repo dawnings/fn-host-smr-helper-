@@ -45,7 +45,7 @@ FNOS_XFS = "fnos-xfs"
 FNOS_F2FS = "fnos-f2fs"
 FNOS_BTRFS = "fnos-btrfs"
 FNOS_MODES = (FNOS_XFS, FNOS_F2FS, FNOS_BTRFS)
-KNOWN_MODES = BARE_SET | {"native", "external"} | set(FNOS_MODES)
+KNOWN_MODES = {"ext4", "xfs", "btrfs", "f2fs"} | BARE_SET | {"native", "external"} | set(FNOS_MODES)
 SMR_MARK = "SMR-"
 
 
@@ -269,6 +269,7 @@ def derive(var):
     for vol_id, (row_uuid, comment) in rows.items():
         by_uuid[row_uuid] = (vol_id, comment)
 
+    existing, _ = load_volumes(var)
     catalog = disks()
     by_device = {}
     for serial, info in catalog.items():
@@ -279,6 +280,11 @@ def derive(var):
         fstype = info["fstype"]
         where = mounts.get(device) or mounts.get(info["by_id"]) or []
         bare = [mp for mp in where if mp.startswith(VOL00 + "/")]
+        saved = existing.get(serial)
+        if (isinstance(saved, dict) and saved.get("mode") in ("ext4", "xfs", "btrfs", "f2fs")
+                and saved.get("uuid") == info["uuid"]):
+            records[serial] = saved
+            continue
         if bare and fstype in BARE_MODES:
             records[serial] = {"mountpoint": bare[0],
                                "mode": BARE_MODES[fstype],

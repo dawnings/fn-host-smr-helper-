@@ -33,6 +33,7 @@ XFS_OK = ("/usr/sbin/mkfs.xfs", "mkfs.xfs version 6.15.0")
 XFS_OLD = ("/usr/sbin/mkfs.xfs", "mkfs.xfs version 6.1.0")
 BTRFS_OK = ("/usr/sbin/mkfs.btrfs", "btrfs-progs v6.2")
 ZONEFS_OK = ("/usr/sbin/mkzonefs", "mkzonefs, part of zonefs-tools v1.6.0")
+EXT4_OK = ("/usr/sbin/mkfs.ext4", "mke2fs 1.47.0")
 F2FS_OK = ("/usr/sbin/mkfs.f2fs", "mkfs.f2fs 1.15.0 (2022-05-13)")
 DMZADM = ("app/compat/dmzadm", "")
 DMSETUP = ("/usr/sbin/dmsetup", "dmsetup version 2.03.16")
@@ -40,11 +41,11 @@ PSQL = ("/usr/bin/psql", "psql (PostgreSQL) 15.8")
 LVS = ("/usr/sbin/lvs", "LVM version: 2.03.16(2) (2022-05-18)")
 
 HEALTHY = {"mkfs.xfs": XFS_OK, "mkfs.btrfs": BTRFS_OK, "mkzonefs": ZONEFS_OK,
-           "mkfs.f2fs": F2FS_OK,
+           "mkfs.ext4": EXT4_OK, "mkfs.f2fs": F2FS_OK,
            "dmzadm": DMZADM, "dmsetup": DMSETUP, "psql": PSQL, "lvs": LVS}
 # Everything except mkfs.xfs, for the upgrade cases.
 WITHOUT_XFS = {"mkfs.btrfs": BTRFS_OK, "mkzonefs": ZONEFS_OK,
-               "mkfs.f2fs": F2FS_OK, "dmzadm": DMZADM,
+               "mkfs.ext4": EXT4_OK, "mkfs.f2fs": F2FS_OK, "dmzadm": DMZADM,
                "dmsetup": DMSETUP, "psql": PSQL, "lvs": LVS}
 # Only the shipped binary, so both mkfs paths get exercised.
 BARE = {"dmzadm": DMZADM, "dmsetup": DMSETUP, "psql": PSQL, "lvs": LVS}
@@ -233,12 +234,12 @@ check("probe: the version line of every tool parses", t_parse_version)
 
 
 def t_status_shape():
-    machine = Machine(tools={"mkfs.btrfs": BTRFS_OK, "mkfs.f2fs": F2FS_OK,
+    machine = Machine(tools={"mkfs.btrfs": BTRFS_OK, "mkfs.ext4": EXT4_OK, "mkfs.f2fs": F2FS_OK,
                            "dmzadm": DMZADM,
                              "dmsetup": DMSETUP, "psql": PSQL, "lvs": LVS})
     report = machine.status()
     names = [tool["name"] for tool in report["tools"]]
-    assert names == ["mkfs.xfs", "mkfs.btrfs", "mkzonefs", "mkfs.f2fs", "dmzadm",
+    assert names == ["mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "mkzonefs", "mkfs.f2fs", "dmzadm",
                      "dmsetup", "psql", "lvs", "gcc", "make", "ld"], names
     assert report["ok"] is False, "a missing mkfs.xfs must not report ok"
     assert "mkfs.xfs" in report["installable"], report["installable"]
@@ -293,7 +294,7 @@ def t_source_built_tool_counts_as_satisfied():
         "mkfs.xfs": ("/usr/local/sbin/mkfs.xfs", "mkfs.xfs version 6.15.0"),
         "mkzonefs": ("/usr/local/sbin/mkzonefs",
                      "mkzonefs, part of zonefs-tools v1.5.0"),
-        "mkfs.btrfs": BTRFS_OK, "mkfs.f2fs": F2FS_OK, "dmzadm": DMZADM,
+        "mkfs.btrfs": BTRFS_OK, "mkfs.ext4": EXT4_OK, "mkfs.f2fs": F2FS_OK, "dmzadm": DMZADM,
         "dmsetup": DMSETUP, "psql": PSQL, "lvs": LVS})
     report = machine.status()
     assert report["ok"] is True, report["missing"]
@@ -505,7 +506,7 @@ check("install: the 900s build and 60s apt budgets are the defaults",
 
 def t_system_tools_are_probed_only():
     machine = Machine(tools={"mkfs.xfs": XFS_OK, "mkfs.btrfs": BTRFS_OK,
-                             "mkzonefs": ZONEFS_OK, "mkfs.f2fs": F2FS_OK,
+                             "mkzonefs": ZONEFS_OK, "mkfs.ext4": EXT4_OK, "mkfs.f2fs": F2FS_OK,
                              "dmzadm": DMZADM})
     worker, report = machine.install()
     for name in ("dmsetup", "psql", "lvs"):
@@ -515,7 +516,7 @@ def t_system_tools_are_probed_only():
     installed = [call[-1] for call in machine.commands(["apt-get", "install"])]
     assert installed == [], "system tools must never be installed: " + str(installed)
     # 4 formatting tools + dmzadm + the 3 compat-tier compiler tools
-    assert report["counts"]["total"] == 8, report["counts"]
+    assert report["counts"]["total"] == 9, report["counts"]
 check("install: dmsetup / psql / lvs are probed only",
       t_system_tools_are_probed_only)
 
@@ -544,7 +545,7 @@ def t_one_broken_tool_does_not_abort():
     report = worker.install()
     assert result_of(report, "mkfs.btrfs")["action"] == "failed", report["counts"]
     assert "boom" in result_of(report, "mkfs.btrfs")["message"]
-    assert report["counts"]["total"] == 8, report["counts"]
+    assert report["counts"]["total"] == 9, report["counts"]
     assert "异常" in " ".join(report["log"]), report["log"]
 check("install: one broken tool does not abort the run",
       t_one_broken_tool_does_not_abort)

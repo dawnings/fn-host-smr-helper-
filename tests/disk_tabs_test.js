@@ -1,0 +1,33 @@
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const app = fs.readFileSync(path.join(__dirname, '../app/www/app.js'), 'utf8');
+const elements = {};
+const document = {
+  querySelector(selector) { return elements[selector] ||= { style: {} }; },
+  querySelectorAll() { return []; },
+};
+vm.runInNewContext(app.replace('  init();', `
+  const disk = {name:'sdb', serial:'SSD1', ordinary:true, mounts:[], upper:[], model:'SSD'};
+  state.automount={ordinary:[disk], records:[], mappings:{sda:[{kernel:'dm-4',mounted:true}]}};
+  state.data={disks:[{serial:'HGST1',name:'sda',upper:['dm-4'],busy:true,mounts:['/vol5'],fstype:'xfs'},{serial:'',name:'dm-4'}]};
+  state.expanded.HGST1=true;
+  renderDiskTable(state.data);
+  assert.match($('#disk-table').innerHTML,/HGST1/);
+  assert.doesNotMatch($('#disk-table').innerHTML,/SSD1|序列号未知/);
+  assert.match($('#disk-table').innerHTML,/disabled>删除映射 dm-4/);
+  state.diskKind='ordinary';
+  renderDiskTable(state.data);
+  assert.match($('#disk-table').innerHTML,/SSD1/);
+  assert.doesNotMatch($('#disk-table').innerHTML,/HGST1|dm-4/);
+  state.disk=disk;
+  state.ordinaryOptions=Object.keys(PLAIN_LABELS).map(id=>({id,available:true}));
+  assert.equal(orderedFormatModes().length,4);
+  assert.equal(primaryOf(disk,statusOf(disk)).type,'format');
+  disk.blocked='occupied'; disk.mounts=['/'];
+  assert.equal(primaryOf(disk,statusOf(disk)).type,'detail');
+  assert.equal(actionsOf(statusOf(disk)).length,0);
+  state.disk=state.data.disks[0];
+  assert(!formatModes().some(m=>Object.hasOwn(PLAIN_LABELS,m.id)));
+`), {assert, document, location:{pathname:'/app/'}, console});

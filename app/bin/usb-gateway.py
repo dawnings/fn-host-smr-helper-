@@ -92,6 +92,7 @@ def peer_credential(sock):
     return uid, gid, pid
 
 
+import plain
 from scan import scan
 from native_registry import rebuild
 import link_policy
@@ -690,7 +691,8 @@ class Handler(BaseHTTPRequestHandler):
                         token.encode(), supplied.encode()):
                     self.send_error(403)
                     return
-                result = force_initialize(
+                initialize_disk = plain.initialize if payload.get("mode") in plain.LABELS else force_initialize
+                result = initialize_disk(
                     self.server.var, self.server.root,
                     payload.get("serial"), payload.get("device"),
                     payload.get("model") or "Host-SMR", payload.get("mode"),
@@ -738,6 +740,7 @@ class Handler(BaseHTTPRequestHandler):
         status = 200
         try:
             data = format_options()
+            data["ordinary"] = plain.options()
         except Exception as error:
             print("Format options: {!r}".format(error), flush=True)
             status = 500
@@ -790,7 +793,9 @@ class Handler(BaseHTTPRequestHandler):
                 if (state.get("job") or {}).get("status") == "running":
                     raise ValueError("有磁盘任务正在运行，请等待完成。")
                 action = str(payload.get("action") or "mount")
-                if action == "adopt":
+                if action == "remove-mapping":
+                    data = plain.remove_mapping(self.server.var, payload)
+                elif action == "adopt":
                     # 登记一块已经在 /vol00 下挂载、但本应用还没有记录的盘。
                     # 只读事实、只写记录，不挂载也不卸载。
                     data = adopt_external(self.server.var, payload.get("serial"))
@@ -842,6 +847,10 @@ class Handler(BaseHTTPRequestHandler):
         status = 200
         try:
             data = automount_status(self.server.var)
+            try:
+                data.update(plain.inventory())
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+                data["ordinary_error"] = str(error)
         except Exception as error:
             # Read-only endpoint: a broken record must not take the page down.
             print("Automount status failed: {!r}".format(error), flush=True)

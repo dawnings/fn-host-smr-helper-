@@ -40,6 +40,7 @@ FAKE_ELF = (b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 10 + b"\x3e\x00")
 COMPILER_TOOLS = ("gcc", "make", "ld")
 
 FORMAT_TOOLS = {
+    "mkfs.ext4": ("/usr/sbin/mkfs.ext4", "mke2fs 1.47.0"),
     "mkfs.xfs": ("/usr/sbin/mkfs.xfs", "mkfs.xfs version 6.16.0"),
     "mkfs.btrfs": ("/usr/sbin/mkfs.btrfs", "btrfs-progs v6.9"),
     "mkzonefs": ("/usr/sbin/mkzonefs", "mkzonefs, part of zonefs-tools v1.6.0"),
@@ -59,6 +60,7 @@ VERSIONS = {
     "mkfs.xfs": "mkfs.xfs version 6.16.0",
     "mkfs.btrfs": "btrfs-progs v6.9",
     "mkzonefs": "mkzonefs, part of zonefs-tools v1.6.0",
+    "mkfs.ext4": "mke2fs 1.47.0",
     "mkfs.f2fs": "mkfs.f2fs 1.15.0 (2022-05-13)",
     "dmsetup": "dmsetup version 2.03.16",
     "psql": "psql (PostgreSQL) 15.8",

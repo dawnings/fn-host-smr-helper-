@@ -127,6 +127,8 @@ def msgfmt_stub():
 
 
 DEFAULT_SPECS = (
+    {"name": "mkfs.ext4", "label": "EXT4 (e2fsprogs)", "flags": ("-V",),
+     "minimum": None, "modes": ("ext4",), "packages": ("e2fsprogs",), "tiers": ()},
     {
         "name": "mkfs.xfs",
         "label": "xfsprogs (mkfs.xfs)",

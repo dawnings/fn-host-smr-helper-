@@ -72,6 +72,8 @@ BARE_MOUNT_OPTIONS = {XFS_ZONED: "max_open_zones=128",
 # Reverse map used when a volume already exists on disk and has to be adopted
 # rather than formatted: the probed filesystem says which mode it must be.
 BARE_FSTYPES = {fstype: mode for mode, fstype in MOUNT_TYPES.items()}
+PLAIN_TYPES = ("ext4", "xfs", "btrfs", "f2fs")
+MOUNT_TYPES.update({fs: fs for fs in PLAIN_TYPES})
 
 # External volumes are mounted under /vol00/<model>_<serial>. Module level
 # paths keep the mount point and the lock testable without a real /vol00.
@@ -270,7 +272,7 @@ def normalize_mode(mode):
         raise ValueError("请选择格式化用途。")
     value = mode.strip()
     value = ALIASES.get(value, value)
-    if value not in MODES:
+    if value not in MODES and value not in PLAIN_TYPES:
         raise ValueError("请选择格式化用途。")
     return value
 

@@ -15,7 +15,7 @@
 
   /* 包里这一版的版本号。页面显示它而不是后端的 self-report：装的是哪个
      包，用户就看到哪个号，两者不一致时以包为准。 */
-  const PACKAGE_VERSION = '0.1.0';
+  const PACKAGE_VERSION = '0.2.0';
 
   const base = location.pathname.replace(/\/?$/, '/');
   const POLL_INTERVAL = 1200;
@@ -288,6 +288,8 @@
     link: null,
     linkError: '',
     linkDraft: null,
+    diskKind: 'hm',
+    ordinaryOptions: [],
     formatOptions: null,
     formatError: '',
     formatMode: '',
@@ -528,7 +530,73 @@
     return volumeRecords().find(record => record && record.serial === disk.serial) || null;
   }
 
+  const PLAIN_LABELS = { ext4: 'EXT4', xfs: 'XFS', btrfs: 'Btrfs', f2fs: 'F2FS' };
+
+  function ordinaryDisks() {
+    return state.automount?.ordinary || [];
+  }
+
+  function physicalDisks(data) {
+    return (data?.disks || []).filter(d => !/^dm-\d+$/.test(d.name));
+  }
+
+  function ordinaryView(disk) {
+    const volume = disk.rowKey ? null : volumeRecordOf(disk);
+    const mode = Object.hasOwn(PLAIN_LABELS, volume?.mode) ? volume.mode : '';
+    const mounts = disk.mounts || [];
+    const fs = PLAIN_LABELS[disk.fstype] || disk.fstype || PLAIN_LABELS[mode] || '未检测到';
+    const managed = !!mode && (!mounts.length || (mounts.length === 1 && mounts[0] === volume.mountpoint));
+    const view = {
+      mode, mounts, fileSystem: fs, purpose: fs, managed, volumeRecord: volume,
+      mountOwner: managed ? '本应用（/vol00 外置卷）' : '未登记',
+      label: mounts.length ? '已挂载' : '使用中', key: 'busy', tone: 'muted',
+      hint: disk.blocked || '', actions: [], primary: { type: 'detail', label: '查看详情' }
+    };
+    if (managed && volume.state === 'mounted' && mounts.length && !disk.upper.length && !disk.protectedUse) {
+      return Object.assign(view, {label: '已挂载', key: 'mounted', tone: 'ok',
+        hint: '解除链接前请关闭正在访问该目录的程序。', actions: ['unmount', 'remount'],
+        primary: {type:'unmount', label:'解除链接'}});
+    }
+    if (disk.blocked) return view;
+    if (managed && volume.state === 'ready') {
+      return Object.assign(view, {label:'待挂载', key:'ready', tone:'info', hint:volume.message,
+        actions:['mount','format'], primary:{type:'mount',label:'挂载使用'}});
+    }
+    return Object.assign(view, {key:'idle', label:'未挂载', tone:'info', actions:['format'],
+      hint:'整盘格式化会清空已有分区和数据。', primary:{type:'format',label:'格式化'}});
+  }
+
+  function mappingButtons(disk, status) {
+    if (status.fnos || status.dmMode || disk.rowKey) return '';
+    return (state.automount?.mappings?.[disk.name] || []).map(m =>
+      '<button type="button" class="btn danger" data-remove-map="' + esc(m.kernel) +
+      '" data-device="' + esc(disk.name) + '"' + (m.mounted || isBusy() ? ' disabled' : '') +
+      '>删除映射 ' + esc(m.kernel) + '</button>' +
+      (m.mounted ? '<span class="hint">请先卸载并解除占用。</span>' : '')
+    ).join('');
+  }
+
+  async function removeMap(button) {
+    const name = button.dataset.device;
+    const disk = physicalDisks(state.data).concat(ordinaryDisks()).find(d => d.name === name);
+    const mapping = state.automount?.mappings?.[name]?.find(m => m.kernel === button.dataset.removeMap);
+    if (!disk || !mapping || mapping.mounted || isBusy()) return;
+    if (!await askConfirm({title:'删除映射 ' + mapping.kernel,
+      body: '将解除 ' + disk.serial + ' 上的 ' + mapping.name +
+        ' 映射，映射设备将停止提供访问。保留盘上数据及卷记录，其他服务仍可能重新创建映射。',
+      danger:true, okLabel:'删除映射'})) return;
+    beginBusy('正在删除映射');
+    try {
+      const result = await postJSON('api/format-mount', {action:'remove-mapping',
+        serial:disk.serial, device:name, kernel:mapping.kernel, mapping:mapping.name});
+      await refresh(true);
+      setNotice(result.message, 'ok');
+    } catch (error) { setNotice(error.message, 'bad'); }
+    finally { endBusy(); }
+  }
+
   function isZonedMode(mode) {
+    if (Object.hasOwn(PLAIN_LABELS, mode)) return true;
     return ZONED_MODES.indexOf(mode) >= 0;
   }
 
@@ -546,6 +614,7 @@
   }
 
   function modeLabel(mode) {
+    if (Object.hasOwn(PLAIN_LABELS, mode)) return PLAIN_LABELS[mode];
     return MODE_LABELS[mode] || (mode ? String(mode) : '未确定');
   }
 
@@ -650,6 +719,7 @@
 
   /* 统一盘视图：状态只在这里判定，列表、概览、详情和按钮不再各算一套。 */
   function buildDiskView(disk) {
+    if (disk.ordinary) return ordinaryView(disk);
     const record = recordOf(disk);
     const volume = volumeRecordOf(disk);
     const mode = modeOf(disk, record, volume);
@@ -732,6 +802,7 @@
   }
 
   function primaryOf(disk, status) {
+    if (status.primary) return status.primary;
     const definition = stateDefinition(status.key);
     const family = statusFamily(status);
     const primary = definition.primary[family] || definition.primary.any || { type: 'detail', label: '查看详情' };
@@ -739,6 +810,7 @@
   }
 
   function actionsOf(status) {
+    if (status.actions) return status.actions;
     const definition = stateDefinition(status.key);
     const family = statusFamily(status);
     return (definition.actions[family] || definition.actions.any || []).slice();
@@ -831,7 +903,7 @@
   function renderStats(data) {
     const box = $('#stat-grid');
     if (!box) return;
-    const disks = Array.isArray(data.disks) ? data.disks : [];
+    const disks = physicalDisks(data).concat(ordinaryDisks());
     const views = disks.map(disk => ({ disk: disk, status: statusOf(disk) }));
     const tasks = views.filter(view => isActionable(view.status));
     const mounted = views.filter(view => view.status.key === 'mounted').length;
@@ -885,16 +957,16 @@
     const status = view.status;
     return '<div class="compact-disk-row"><span class="status-dot ' + esc(status.tone) + '"></span>' +
       '<div><strong>' + esc(disk.model || disk.name || '未知型号') + '</strong>' +
-      '<small><span class="mono">' + esc(disk.serial || '') + '</span> · ' + esc(modeLabel(status.mode)) + '</small></div>' +
+      '<small><span class="mono">' + esc(disk.serial || '') + '</span> · ' + esc(status.purpose || modeLabel(status.mode)) + '</small></div>' +
       '<span class="badge ' + esc(status.tone) + '">' + esc(status.label) + '</span>' +
-      '<button type="button" class="btn small quiet" data-detail="' + esc(disk.serial) + '">管理</button></div>';
+      '<button type="button" class="btn small quiet" data-detail="' + esc(disk.rowKey || disk.serial) + '">管理</button></div>';
   }
 
   function renderOverview(data) {
     const grid = $('#overview-disks');
     const empty = $('#overview-empty');
     if (!grid || !empty) return;
-    const disks = Array.isArray(data.disks) ? data.disks : [];
+    const disks = physicalDisks(data).concat(ordinaryDisks());
     const views = disks.map(disk => ({ disk: disk, status: statusOf(disk) }));
     const tasks = views.filter(view => isActionable(view.status));
     const count = $('#task-count');
@@ -911,17 +983,17 @@
   function diskItemHtml(disk) {
     const status = statusOf(disk);
     const primary = primaryOf(disk, status);
-    const serial = disk.serial || '';
+    const serial = disk.rowKey || disk.serial || '';
     const expanded = !!state.expanded[serial];
     const location = status.mounts.length ? status.mounts.join('、') : status.mountOwner;
     return '<article class="disk-item ' + esc(status.tone) + '" data-disk-row="' + esc(serial) + '" data-mode="' + esc(status.mode) + '" data-status="' + esc(status.key) + '">' +
       '<div class="disk-line">' +
       '<button type="button" class="disk-identity" data-expand="' + esc(serial) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '" aria-controls="disk-detail-' + esc(serial) + '">' +
       '<span class="expand-chevron" aria-hidden="true">›</span><span><strong>' + esc(disk.model || disk.name || '未知型号') + '</strong>' +
-      '<small class="mono">' + esc(serial || '序列号未知') + '</small></span></button>' +
+      '<small class="mono">' + esc(disk.serial || disk.name || '序列号未知') + '</small></span></button>' +
       '<span class="disk-state"><span class="status-dot ' + esc(status.tone) + '"></span><span class="badge ' + esc(status.tone) + '">' + esc(status.label) + '</span></span>' +
       '<span class="disk-capacity">' + esc(sizeText(disk.size)) + '</span>' +
-      '<span class="disk-purpose"><strong>' + esc(modeLabel(status.mode)) + '</strong><small title="' + esc(location) + '">' + esc(location) + '</small></span>' +
+      '<span class="disk-purpose"><strong>' + esc(status.purpose || modeLabel(status.mode)) + '</strong><small title="' + esc(location) + '">' + esc(location) + '</small></span>' +
       '<span class="disk-row-actions"><button type="button" class="btn small ' + primaryClass(primary.type) + '" data-primary="' + esc(serial) + '"' + (isBusy() ? ' disabled' : '') + '>' + esc(primary.label) + '</button></span>' +
       '</div>' + (expanded ? diskDetailHtml(disk, status) : '') + '</article>';
   }
@@ -929,7 +1001,21 @@
   function renderDiskTable(data) {
     const box = $('#disk-table');
     if (!box) return;
-    const disks = Array.isArray(data.disks) ? data.disks : [];
+    const ordinary = state.diskKind === 'ordinary';
+    const disks = ordinary ? ordinaryDisks() : physicalDisks(data);
+    $$('[data-kind]').forEach(button => {
+      const selected = button.dataset.kind === state.diskKind;
+      button.setAttribute('aria-selected', String(selected));
+      button.classList.toggle('active', selected);
+      const count = button.dataset.kind === 'hm' ? physicalDisks(data).length : ordinaryDisks().length;
+      button.textContent = (button.dataset.kind === 'hm' ? 'HM-SMR' : '普通盘') + ' · ' + count;
+    });
+    $('#port-fold').hidden = ordinary;
+    $('#identify-btn').hidden = ordinary;
+    if (ordinary && !disks.length) {
+      box.innerHTML = '<div class="empty-state compact"><p>' + esc(state.automount?.ordinary_error || '未发现普通硬盘。') + '</p></div>';
+      return;
+    }
     if (!disks.length) {
       box.innerHTML = '<div class="empty-state compact"><p>还没有识别到硬盘。点「识别新硬盘」开始扫描。</p></div>';
       return;
@@ -1189,7 +1275,7 @@
       box.innerHTML = '<p class="empty-state compact"><p>还没有登记硬盘。在「硬盘」页格式化或恢复映射后会出现在这里。</p></p>';
       return;
     }
-    const disks = Array.isArray(data.disks) ? data.disks : [];
+    const disks = physicalDisks(data).concat(ordinaryDisks());
     box.innerHTML = list.map(record => {
       const disk = disks.find(item => item.serial === record.serial);
       const volume = record.volumeRecord || (disk ? volumeRecordOf(disk) : null);
@@ -1260,7 +1346,7 @@
 
   function diskActionsHtml(disk, status) {
     const primary = primaryOf(disk, status);
-    return actionsOf(status).map(type => {
+    return mappingButtons(disk, status) + actionsOf(status).map(type => {
       let disabled = isBusy();
       let reason = '';
       if (type === 'release' && (status.mounts.length || !status.mapped)) {
@@ -1274,9 +1360,9 @@
   }
 
   function diskDetailHtml(disk, status) {
-    const serial = disk.serial || '';
+    const serial = disk.rowKey || disk.serial || '';
     const rows = [
-      ['型号', disk.model || '未知', false], ['序列号', serial || '未知', true],
+      ['型号', disk.model || '未知', false], ['序列号', disk.serial || '未知', true],
       ['容量', sizeText(disk.size), false], ['设备', disk.name ? '/dev/' + disk.name : '—', true]
     ];
     /* 裸 zoned 没有 dm/LVM，明确省略，而不是显示误导性的“未映射 / —”。 */
@@ -1496,8 +1582,8 @@
   }
 
   function findDisk(serial) {
-    const disks = state.data && Array.isArray(state.data.disks) ? state.data.disks : [];
-    return disks.find(item => item.serial === serial) || null;
+    const disks = physicalDisks(state.data).concat(ordinaryDisks());
+    return disks.find(item => (item.rowKey || item.serial) === serial) || null;
   }
 
   async function runDiskAction(type, serial) {
@@ -2336,6 +2422,7 @@
   }
 
   function formatModes() {
+    if (state.disk?.ordinary) return state.ordinaryOptions;
     return Array.isArray(state.formatOptions) && state.formatOptions.length
       ? state.formatOptions : FALLBACK_FORMAT_MODES;
   }
@@ -2366,10 +2453,12 @@
     try {
       const data = await apiFetch('api/format-options', { cache: 'no-store' });
       const modes = data && Array.isArray(data.modes) ? data.modes : [];
+      state.ordinaryOptions = data.ordinary || [];
       state.formatOptions = modes.length ? modes : FALLBACK_FORMAT_MODES;
       state.formatRecommended = (data && data.recommended) || DEFAULT_FORMAT_MODE;
       state.formatError = (data && data.error) || '';
     } catch (error) {
+      state.ordinaryOptions = [];
       state.formatOptions = FALLBACK_FORMAT_MODES;
       state.formatError = error.message;
     }
@@ -2382,7 +2471,7 @@
   }
 
   function ensureFormatOptions() {
-    if (state.formatOptions) return;
+    if (state.formatOptions && (!state.disk?.ordinary || state.ordinaryOptions.length)) return;
     loadFormatOptions().catch(() => {
       /* 已退回内置文案，界面不会空白 */
     });
@@ -2391,7 +2480,9 @@
   function renderFormatModes() {
     const box = $('#format-modes');
     if (!box) return;
-    const recommended = state.formatRecommended || DEFAULT_FORMAT_MODE;
+    const recommended = state.disk?.ordinary ? 'ext4' : state.formatRecommended || DEFAULT_FORMAT_MODE;
+    const locationTabs = $('#format-dialog .format-tabs');
+    if (locationTabs) locationTabs.style.display = state.disk?.ordinary ? 'none' : '';
     const all = orderedFormatModes();
     // tab 只影响展示；已选模式若不在当前 tab，自动落到该 tab 的推荐项。
     const visible = all.filter(item => formatTabOf(item.id) === state.formatTab);
@@ -2428,11 +2519,12 @@
     }).join('');
     const note = $('#format-modes-note');
     if (note) {
-      if (state.formatError) note.textContent = '没能读到本机的格式化能力：' + state.formatError;
+      if (state.disk?.ordinary && !state.ordinaryOptions.length) note.textContent = '正在检查普通盘格式化工具，请稍后重试。';
+      else if (state.formatError) note.textContent = '没能读到本机的格式化能力：' + state.formatError;
       else if (!state.formatMode) note.textContent = '没有可用的格式化方式，请先到设置页补齐依赖。';
       else if (isFnosMode(state.formatMode)) {
         note.textContent = '飞牛原生空间（XFS）会挂到 /vol<id>，显示在飞牛「存储空间管理」里；重启后由本应用的自动挂载服务重建 dm 映射。';
-      } else note.textContent = '外置盘会挂载到 /vol00/<型号>_<序列号>；实测 XFS（zoned）最快。';
+      } else note.textContent = '外置盘会挂载到 /vol00/<型号>_<序列号>。';
     }
   }
 
@@ -2447,7 +2539,7 @@
   function syncFormatMode() {
     const submit = $('#format-submit');
     if (!submit) return;
-    const short = FORMAT_MODE_SHORT[state.formatMode];
+    const short = PLAIN_LABELS[state.formatMode] || FORMAT_MODE_SHORT[state.formatMode];
     submit.textContent = short ? '清空并格式化为 ' + short : '清空并格式化';
     const info = formatModeInfo(state.formatMode);
     submit.title = info && info.label ? info.label : '';
@@ -2467,16 +2559,18 @@
     const input = $('#format-confirm');
     const submit = $('#format-submit');
     if (!input || !submit) return;
-    submit.disabled = !state.disk || input.value !== state.disk.serial || isBusy();
+    submit.disabled = !state.disk || !state.disk.serial || !formatModeInfo(state.formatMode)?.available || input.value !== state.disk.serial || isBusy();
   }
 
   function openFormat(disk, preset) {
     if (!disk) return;
     state.disk = disk;
+    const nameField = $('#format-mount-name');
+    if (nameField) nameField.value = '';
     const target = $('#format-target');
     if (target) target.textContent = [disk.model || disk.name || '未知型号', disk.serial || '序列号未知', sizeText(disk.size)].join(' · ');
     // 预设优先（表格/详情页入口），否则沿用这块盘现有的模式，最后用推荐项。
-    const wanted = preset || statusOf(disk).mode;
+    const wanted = preset || statusOf(disk).mode || (disk.ordinary ? 'ext4' : '');
     // 这块盘现在是什么用途，就打开对应的 tab：飞牛空间开飞牛空间的分页，
     // 裸盘开外置存储的分页。用户不用先想清楚再找。
     state.formatTab = formatTabOf(pickFormatMode(wanted));
@@ -2564,7 +2658,8 @@
       return;
     }
     // 已经展开就收起：详情入口本身就是开关，否则点了没法关掉。
-    if (state.expanded[serial]) {
+    state.diskKind = findDisk(serial).ordinary ? 'ordinary' : 'hm';
+    if (state.expanded[serial] && state.tab === 'disks') {
       toggleDisk(serial);
       return;
     }
@@ -2572,7 +2667,7 @@
     if (state.tab !== 'disks') setTab('disks');
     else render();
     requestAnimationFrame(() => {
-      const panel = document.querySelector('[data-detail-panel="' + serial + '"]');
+      const panel = $$('[data-detail-panel]').find(el => el.dataset.detailPanel === serial);
       if (panel) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     });
   }
@@ -2742,6 +2837,8 @@
   /* ------------------------------------------------------------------ */
 
   const CLICK_ROUTES = [
+    ['[data-kind]', el => {state.diskKind = el.dataset.kind; render();}],
+    ['[data-remove-map]', removeMap],
     ['[data-ask-cancel]', () => closeAsk(false)],
     ['[data-close]', element => {
       const dialog = document.getElementById(element.dataset.close);
@@ -2771,7 +2868,7 @@
     });
 
     on('#refresh-btn', 'click', manualRefresh);
-    on('#identify-btn', 'click', () => act({ action: 'identify' }));
+    on('#identify-btn', 'click', () => state.diskKind === 'ordinary' ? manualRefresh() : act({ action: 'identify' }));
     on('#identify-force-btn', 'click', () => act({ action: 'identify-force' }));
     on('#port-identify-btn', 'click', openPortDialog);
     on('#usb-scan-btn', 'click', loadUSB);
