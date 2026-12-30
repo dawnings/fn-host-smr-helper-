@@ -15,8 +15,8 @@ class StoreTests(unittest.TestCase):
     def test_formats(self):
         js = (ROOT / "app/www/app.js").read_text()
         expected = {"btrfs-zoned", "btrfs-dmz", "xfs-zoned", "f2fs-zoned", "zonefs"}
-        self.assertEqual(set(fmt.MODES), expected)
-        self.assertEqual(set(fmt.MODE_INFO), expected)
+        self.assertEqual(set(fmt.HM_MODES), expected)
+        self.assertEqual(set(fmt.MODE_INFO), expected | set(fmt.PLAIN_TYPES))
         self.assertEqual(set(automount.MOUNT_TYPES), expected | {"ext4", "xfs", "btrfs", "f2fs"})
         for name in ("ZONED_MODES", "FORMAT_MODE_ORDER"):
             array = re.search(r"const " + name + r" = (\[.*?\]);", js).group(1)

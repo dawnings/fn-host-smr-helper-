@@ -93,10 +93,9 @@ def peer_credential(sock):
 
 
 import deps
-import plain
 from scan import scan
 from automount import pending_zac, restore_on_start, status as automount_status
-from force_initialize import (initialize as force_initialize,
+from force_initialize import (initialize as force_initialize, inventory, remove_mapping,
                               format_options as format_options,
                               mount_external as format_mount,
                               adopt_external,
@@ -149,7 +148,7 @@ def format_options_fallback(reason):
     """
     modes = []
     for mode, info in FORMAT_MODE_INFO.items():
-        modes.append({"id": mode, "label": info["label"], "desc": info["desc"],
+        modes.append({"id": mode, "ordinary": info.get("ordinary", False), "label": info["label"], "desc": info["desc"],
                       "perf": info["perf"], "warning": info["warning"],
                       "available": False, "reason": reason,
                       "tool": info["tool"], "tool_path": "", "tool_version": ""})
@@ -407,8 +406,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_error(403)
                     return
                 self.audit("initialize-selected")
-                initialize_disk = plain.initialize if payload.get("mode") in plain.LABELS else force_initialize
-                result = initialize_disk(
+                result = force_initialize(
                     self.server.var, self.server.root,
                     payload.get("serial"), payload.get("device"),
                     payload.get("model") or "Host-SMR", payload.get("mode"),
@@ -450,7 +448,6 @@ class Handler(BaseHTTPRequestHandler):
         status = 200
         try:
             data = format_options()
-            data["ordinary"] = plain.options()
         except Exception as error:
             print("Format options: {!r}".format(error), flush=True)
             status = 500
@@ -495,7 +492,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("有磁盘任务正在运行，请等待完成。")
                 action = str(payload.get("action") or "mount")
                 if action == "remove-mapping":
-                    data = plain.remove_mapping(self.server.var, payload)
+                    data = remove_mapping(self.server.var, payload)
                 elif action == "adopt":
                     # 登记一块已经在 /vol00 下挂载、但本应用还没有记录的盘。
                     # 只读事实、只写记录，不挂载也不卸载。
@@ -538,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = automount_status(self.server.var)
             try:
-                data.update(plain.inventory())
+                data.update(inventory())
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
                 data["ordinary_error"] = str(error)
             data["pending_zac"] = pending_zac(self.server.sysfs)

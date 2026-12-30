@@ -39,7 +39,7 @@ class ExternalTests(unittest.TestCase):
         self.assertEqual([m["id"] for m in modes if not m["available"]], [fmt.DM_BTRFS])
 
     def test_external_lifecycle(self):
-        for mode in fmt.MODES:
+        for mode in fmt.HM_MODES:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 self.exercise(Path(tmp).resolve(), mode)
 
@@ -69,8 +69,8 @@ class ExternalTests(unittest.TestCase):
             return CompletedProcess(args, 0, "uuid", "")
 
         with patch.multiple(fmt, run=run, VOL00=root, _mapper=lambda dm: root/dm,
-                            _selected_device=lambda *a: str(device), _device_from_serial=lambda s: str(device),
-                            _mountpoints=lambda dev: mounted.copy(), _assert_idle=lambda d: None,
+                            _disk_id=lambda dev: str(device), _find_tool=lambda name: name, _device_from_serial=lambda s: str(device),
+                            _mountpoints=lambda dev: mounted.copy(),
                             format_options=lambda: {"modes": [{"id": mode, "available": True}]}), \
              patch.object(automount, "_mapper", fmt._mapper):
             fmt.initialize(root, root, "TEST", "sda", "HC620", mode, "TEST")

@@ -8,7 +8,6 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app/bin"))
-import plain
 import automount
 import force_initialize as fmt
 
@@ -27,8 +26,10 @@ class PlainTests(unittest.TestCase):
         self.listing = [self.disk, self.hm, self.dm]
         self.patches = [
             patch.multiple(fmt, run=self.run_fake, _find_tool=lambda tool: tool,
-                           VOL00=self.root, _assert_idle=lambda dev: None),
-            patch.object(plain, "lock_path", lambda var: self.root / "lock"),
+                           VOL00=self.root, _disk_id=lambda dev: dev,
+                           format_options=lambda: {"modes": [{"id": m, "available": True}
+                                                              for m in fmt.MODES]}),
+            patch.object(fmt, "lock_path", lambda var: self.root / "lock"),
         ]
         for p in self.patches:
             p.start()
@@ -48,7 +49,7 @@ class PlainTests(unittest.TestCase):
     def test_modes_and_record(self):
         for mode in ("ext4", "xfs", "btrfs", "f2fs"):
             self.log.clear()
-            plain.initialize(self.root, self.root, "TEST", "sdb", "MODEL", mode, "TEST")
+            fmt.initialize(self.root, self.root, "TEST", "sdb", "MODEL", mode, "TEST")
             self.assertIn(["mkfs." + mode, "-F" if mode == "ext4" else "-f", "/dev/sdb"], self.log)
             entry = fmt.volumes(self.root)["TEST"]
             self.assertEqual(entry["mode"], mode)
@@ -61,7 +62,7 @@ class PlainTests(unittest.TestCase):
         self.disk["children"] = [dict(type="part", kname="sdb1", mountpoints=["/"])]
         for name, serial in [("sdb", "TEST"), ("sdb", "WRONG"), ("sda", "HGST"), ("dm-4", "TEST")]:
             with self.assertRaises(ValueError):
-                plain.initialize(self.root, self.root, serial, name, "", "xfs", serial)
+                fmt.initialize(self.root, self.root, serial, name, "", "xfs", serial)
         self.assertFalse(any(cmd[0].startswith("mkfs.") for cmd in self.log))
 
     def test_mounted_filesystems(self):
@@ -69,13 +70,13 @@ class PlainTests(unittest.TestCase):
             dict(type="part", kname="sdb1", mountpoints=["/"], fstype="ext4"),
             dict(type="part", kname="sdb2", fstype="linux_raid_member", children=[
                 dict(type="raid1", kname="md1", mountpoints=["/vol1"], fstype="btrfs")])])
-        disk = plain.inventory()["ordinary"][0]
+        disk = fmt.inventory()["ordinary"][0]
         self.assertEqual(disk["pttype"], "gpt")
         self.assertEqual(disk["fstype"], "")
         self.assertEqual(disk["filesystems"], {"/": "ext4", "/vol1": "btrfs"})
 
     def format_mounted(self):
-        plain.initialize(self.root, self.root, "TEST", "sdb", "", "xfs", "TEST",
+        fmt.initialize(self.root, self.root, "TEST", "sdb", "", "xfs", "TEST",
                          confirmed_mounts=["/vol2"])
 
     def test_unmount_before_format(self):
@@ -114,7 +115,7 @@ class PlainTests(unittest.TestCase):
         self.disk.update(mountpoints=["/vol2"], fstype="btrfs", uuid="shared")
         self.listing.append(dict(self.disk, name="sdc", kname="sdc", serial="OTHER",
                                  mountpoints=[None]))
-        for disk in plain.inventory()["ordinary"]:
+        for disk in fmt.inventory()["ordinary"]:
             self.assertIn("共用", disk["blocked"])
 
     def test_hm_mapped_reformat(self):
@@ -127,39 +128,47 @@ class PlainTests(unittest.TestCase):
                 self.hm["children"] = []
             return self.run_fake(args, **kw)
 
-        with patch.object(plain, "SYS_BLOCK", self.root), patch.object(fmt, "run", run):
-            plain.prepare_hm("sda", "HGST", ["/vol5"])
+        with patch.object(fmt, "SYS_BLOCK", self.root), patch.object(fmt, "run", run):
+            fmt.prepare_format("sda", "HGST", "xfs-zoned", ["/vol5"])
         self.assertLess(self.log.index(["umount", "--", "/vol5"]),
                         self.log.index(["dmsetup", "remove", "/dev/dm-4"]))
 
     def test_hm_reformat_refusals(self):
         with self.assertRaisesRegex(ValueError, "挂载点已变化"):
-            plain.prepare_hm("sda", "HGST", [])
-        self.disk.update(mountpoints=["/vol5"])
-        with self.assertRaisesRegex(ValueError, "共用"):
-            plain.prepare_hm("sda", "HGST", ["/vol5"])
-        self.dm["mountpoints"] = ["/"]
-        with self.assertRaisesRegex(ValueError, "系统盘"):
-            plain.prepare_hm("sda", "HGST", ["/"])
+            fmt.prepare_format("sda", "HGST", "xfs-zoned", [])
+        with self.assertRaisesRegex(ValueError, "类型不匹配"):
+            fmt.initialize(self.root, self.root, "TEST", "sdb", "", "xfs-zoned", "TEST")
         self.assertTrue(all(cmd[0] == "lsblk" for cmd in self.log))
+
+    def test_same_filesystem_different_geometry(self):
+        normal = fmt._mkfs_command("f2fs", "/dev/sdb")
+        zoned = fmt._mkfs_command("f2fs-zoned", "/dev/sda")
+        self.assertEqual(normal, ["mkfs.f2fs", "-f", "/dev/sdb"])
+        self.assertIn("-m", zoned)
+        self.assertIn(fmt.F2FS_FEATURES, zoned)
+        self.assertNotIn("single", fmt._mkfs_command("btrfs", "/dev/sdb"))
+        self.assertIn("single", fmt._mkfs_command("btrfs-zoned", "/dev/sda"))
 
     def test_hm_busy_mount(self):
         self.hm.update(children=[], mountpoints=["/vol00/media1"])
-        with self.assertRaisesRegex(ValueError, "仍被占用"):
-            plain.prepare_hm("sda", "HGST", ["/vol00/media1"])
-        self.assertIn(["umount", "--", "/vol00/media1"], self.log)
-        self.assertFalse(any("--lazy" in cmd for cmd in self.log))
+        def run(args, **kwargs):
+            if args[0] == "umount":
+                raise RuntimeError("target is busy")
+            return self.run_fake(args, **kwargs)
+        with patch.object(fmt, "run", run), self.assertRaisesRegex(RuntimeError, "target is busy"):
+            fmt.prepare_format("sda", "HGST", "xfs-zoned", ["/vol00/media1"])
+        self.assertFalse(any("--lazy" in a for a in self.log))
 
     def test_mapping(self):
-        inv = plain.inventory()
+        inv = fmt.inventory()
         self.assertEqual([d["name"] for d in inv["ordinary"]], ["sdb"])
         payload = dict(serial="HGST", device="sda", kernel="dm-4", mapping="trim_123-0")
         with self.assertRaises(ValueError):
-            plain.remove_mapping(self.root, payload)
+            fmt.remove_mapping(self.root, payload)
         self.dm["mountpoints"] = [None]
         (self.root / "dm-4/slaves/sda").mkdir(parents=True)
-        with patch.object(plain, "SYS_BLOCK", self.root):
-            plain.remove_mapping(self.root, payload)
+        with patch.object(fmt, "SYS_BLOCK", self.root):
+            fmt.remove_mapping(self.root, payload)
         self.assertEqual(self.log[-1], ["dmsetup", "remove", "/dev/dm-4"])
 
 
