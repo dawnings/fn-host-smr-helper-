@@ -10,7 +10,7 @@ LABELS = {"ext4": "EXT4", "xfs": "XFS", "btrfs": "Btrfs", "f2fs": "F2FS"}
 DESCRIPTIONS = {"ext4": "通用文件存储", "xfs": "大文件和媒体库",
                 "btrfs": "写时复制与数据校验", "f2fs": "面向闪存设备"}
 SYS_BLOCK = Path("/sys/class/block")
-COLUMNS = "NAME,KNAME,TYPE,SIZE,RO,MODEL,SERIAL,ZONED,FSTYPE,MOUNTPOINTS,PTTYPE"
+COLUMNS = "NAME,KNAME,TYPE,SIZE,RO,MODEL,SERIAL,ZONED,FSTYPE,MOUNTPOINTS,PTTYPE,UUID"
 
 
 def options():
@@ -28,6 +28,16 @@ def inventory():
     report = json.loads(fmt.run(["lsblk", "-J", "-b", "-o", COLUMNS], timeout=15).stdout)
     disks = []
     mappings = {}
+    owners = {}
+    btrfs_members = {}
+    for physical in report["blockdevices"]:
+        if physical["type"] == "disk":
+            for node in fmt._walk([physical]):
+                if node.get("fstype") == "btrfs" and node.get("uuid"):
+                    btrfs_members.setdefault(node["uuid"], set()).add(physical["kname"])
+                for point in node.get("mountpoints") or []:
+                    if point:
+                        owners.setdefault(point, set()).add(physical["kname"])
     for disk in report["blockdevices"]:
         name = disk["kname"]
         if disk["type"] != "disk" or not re.fullmatch(r"sd[a-z]+|nvme[0-9]+n[0-9]+", name):
@@ -36,6 +46,8 @@ def inventory():
         descendants = list(fmt._walk(disk.get("children") or []))
         mounts = sorted({m for dev in [disk, *descendants]
                          for m in dev.get("mountpoints") or [] if m})
+        filesystems = {m: dev["fstype"] for dev in [disk, *descendants]
+                       if dev.get("fstype") for m in dev.get("mountpoints") or [] if m}
         mapped = [dev for dev in descendants if dev["type"] != "part"]
         if serial:
             for dev in disk.get("children") or []:
@@ -50,17 +62,21 @@ def inventory():
             reason = "设备只读或介质未就绪。"
         elif not serial:
             reason = "设备未提供序列号，无法确认整盘格式化目标。"
+        elif any(m in ("/", "/boot", "/boot/efi", "/usr", "/var", "/etc") for m in mounts):
+            reason = "系统盘正在使用，请从其他系统启动后离线处理。"
+        elif any(len(owners[m]) > 1 for m in mounts) or any(
+                len(btrfs_members.get(d.get("uuid"), ())) > 1 for d in [disk, *descendants]):
+            reason = "多块硬盘共用此存储空间，请先在存储管理中释放该盘，再刷新。"
         elif mapped or any(d.get("fstype") in ("linux_raid_member", "LVM2_member", "zfs_member", "swap", "crypto_LUKS")
                            for d in [disk, *descendants]):
-            reason = "设备已被映射、阵列、交换空间或卷组使用。"
+            reason = "请先释放映射、阵列、交换空间或卷组占用，再刷新。"
         protected = bool(reason)
-        if mounts and not reason:
-            reason = "请先卸载已挂载的文件系统。"
         disks.append({"ordinary": True, "name": name, "id": "/dev/" + name, "serial": serial,
                       "model": disk.get("model") or name, "size": disk.get("size") or 0,
-                      "mounts": mounts, "fstype": disk.get("fstype") or disk.get("pttype") or "",
+                      "mounts": mounts, "fstype": disk.get("fstype") or "",
+                      "pttype": disk.get("pttype") or "", "filesystems": filesystems,
                       "blocked": reason, "protectedUse": protected, "upper": [d["kname"] for d in mapped],
-                      "format": "unmapped", "busy": bool(reason)})
+                      "format": "unmapped", "busy": bool(reason or mounts)})
     for item in disks:
         duplicate = sum(d.get("type") == "disk" and (d.get("serial") or "").strip() == item["serial"]
                         for d in report["blockdevices"]) > 1
@@ -71,7 +87,7 @@ def inventory():
     return {"ordinary": disks, "mappings": mappings}
 
 
-def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=None):
+def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=None, confirmed_mounts=None):
     if mode not in LABELS or not serial or serial != confirm:
         raise ValueError("请核对文件系统与完整序列号。")
     with open(lock_path(var), "a") as lock:
@@ -86,7 +102,19 @@ def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=
             raise ValueError("缺少 mkfs." + mode)
         if "/" in serial or serial in (".", ".."):
             raise ValueError("当前序列号无法用作挂载目录名。")
+        if selected["mounts"] != ([] if confirmed_mounts is None else confirmed_mounts):
+            raise ValueError("挂载点已变化，请刷新后重新确认。")
+        if selected["mounts"]:
+            for point in sorted(selected["mounts"], key=len, reverse=True):
+                fmt.run(["umount", "--", point])
+            current = next((d for d in inventory()["ordinary"]
+                            if d["name"] == device_name and d["serial"] == serial), None)
+            if not current or current["blocked"] or current["mounts"]:
+                raise ValueError("卸载后设备已变化或仍被占用，已停止格式化。")
         fmt._assert_idle(device)
+        if selected["pttype"]:
+            fmt.run(["wipefs", "--all", "--", device])
+            fmt.run(["udevadm", "settle", "--timeout=10"], check=False)
         fmt.run([tool, "-F" if mode == "ext4" else "-f", device], timeout=1800)
         fmt.run(["udevadm", "settle", "--timeout=10"], check=False)
         uuid = fmt._read_uuid(device, mode)

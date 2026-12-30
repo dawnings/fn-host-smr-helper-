@@ -544,20 +544,30 @@
     const volume = disk.rowKey ? null : volumeRecordOf(disk);
     const mode = Object.hasOwn(PLAIN_LABELS, volume?.mode) ? volume.mode : '';
     const mounts = disk.mounts || [];
-    const fs = PLAIN_LABELS[disk.fstype] || disk.fstype || PLAIN_LABELS[mode] || '未检测到';
+    const spaces = mounts.filter(m => /^\/vol[1-9]\d*$/.test(m));
+    const purposes = spaces.map(m => '存储空间 ' + m.slice(4));
+    if (mounts.includes('/')) purposes.unshift('系统盘');
+    const fs = mounts.length ? mounts.map(m => {
+      const type = disk.filesystems?.[m];
+      const label = PLAIN_LABELS[type] || type || '未检测到';
+      return mounts.length > 1 ? m + ' · ' + label : label;
+    }).join('、') : PLAIN_LABELS[disk.fstype] || disk.fstype || PLAIN_LABELS[mode] || '未检测到';
     const managed = !!mode && (!mounts.length || (mounts.length === 1 && mounts[0] === volume.mountpoint));
     const view = {
-      mode, mounts, fileSystem: fs, purpose: fs, managed, volumeRecord: volume,
+      mode, mounts, fileSystem: fs, location: spaces.length ? spaces.join('、') : '',
+      purpose: purposes.join(' / ') || (managed ? '外置卷' : mounts.length ? '数据盘' : disk.pttype ? '已分区' : '普通盘'), managed, volumeRecord: volume,
       mountOwner: managed ? '本应用（/vol00 外置卷）' : '未登记',
       label: mounts.length ? '已挂载' : '使用中', key: 'busy', tone: 'muted',
       hint: disk.blocked || '', actions: [], primary: { type: 'detail', label: '查看详情' }
     };
-    if (managed && volume.state === 'mounted' && mounts.length && !disk.upper.length && !disk.protectedUse) {
-      return Object.assign(view, {label: '已挂载', key: 'mounted', tone: 'ok',
-        hint: '解除链接前请关闭正在访问该目录的程序。', actions: ['unmount', 'remount'],
-        primary: {type:'unmount', label:'解除链接'}});
-    }
     if (disk.blocked) return view;
+    if (mounts.length) {
+      const canUnmount = managed && volume.state === 'mounted';
+      return Object.assign(view, {label: '已挂载', key: 'mounted', tone: 'ok',
+        hint: '整盘格式化会先卸载 ' + mounts.join('、') + '，再清空全部分区和数据。',
+        actions: canUnmount ? ['unmount', 'remount', 'format'] : ['format'],
+        primary: canUnmount ? {type:'unmount', label:'解除链接'} : view.primary});
+    }
     if (managed && volume.state === 'ready') {
       return Object.assign(view, {label:'待挂载', key:'ready', tone:'info', hint:volume.message,
         actions:['mount','format'], primary:{type:'mount',label:'挂载使用'}});
@@ -985,7 +995,7 @@
     const primary = primaryOf(disk, status);
     const serial = disk.rowKey || disk.serial || '';
     const expanded = !!state.expanded[serial];
-    const location = status.mounts.length ? status.mounts.join('、') : status.mountOwner;
+    const location = status.location || (status.mounts.length ? status.mounts.join('、') : status.mountOwner);
     return '<article class="disk-item ' + esc(status.tone) + '" data-disk-row="' + esc(serial) + '" data-mode="' + esc(status.mode) + '" data-status="' + esc(status.key) + '">' +
       '<div class="disk-line">' +
       '<button type="button" class="disk-identity" data-expand="' + esc(serial) + '" aria-expanded="' + (expanded ? 'true' : 'false') + '" aria-controls="disk-detail-' + esc(serial) + '">' +
@@ -1374,6 +1384,7 @@
       rows.push(['映射', (status.dmName || '未记录') + '（dm-linear，开机重建）', true]);
       rows.push(['存储空间 id', status.spaceId || '未记录', true]);
     }
+    if (disk.ordinary && disk.pttype) rows.push(['分区表', disk.pttype === 'dos' ? 'MBR' : disk.pttype.toUpperCase(), false]);
     rows.push(['文件系统', status.fileSystem, false]);
     rows.push(['挂载点', status.mounts.length ? status.mounts.join('、') : '未挂载', true]);
     /* 挂载参数：区带盘的 max_open_zones、f2fs 的 mode=lfs、飞牛空间的 prjquota
@@ -2569,6 +2580,9 @@
     if (nameField) nameField.value = '';
     const target = $('#format-target');
     if (target) target.textContent = [disk.model || disk.name || '未知型号', disk.serial || '序列号未知', sizeText(disk.size)].join(' · ');
+    if (target && disk.ordinary && disk.mounts.length) {
+      target.textContent += ' · 确认后先卸载 ' + disk.mounts.join('、') + '，再清空整盘。卸载失败将停止。';
+    }
     // 预设优先（表格/详情页入口），否则沿用这块盘现有的模式，最后用推荐项。
     const wanted = preset || statusOf(disk).mode || (disk.ordinary ? 'ext4' : '');
     // 这块盘现在是什么用途，就打开对应的 tab：飞牛空间开飞牛空间的分页，
@@ -2631,6 +2645,7 @@
         model: disk.model,
         mode: mode,
         confirm: value,
+        confirmed_mounts: disk.ordinary ? disk.mounts : undefined,
         mount_name: mountName || undefined
       });
       await refresh(true);
