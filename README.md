@@ -53,6 +53,22 @@ node --check app/www/app.js
 
 外置卷测试使用模拟命令，覆盖五种格式的启动挂载、重复启动和 dm-zoned 映射恢复，不访问真实硬盘。
 
+## 后续计划 · 外置盘阵列管理
+
+**规划中，尚未实机验证。** 0.2.0 不提供 RAID 创建或管理功能。
+
+优先验证每块 HM-SMR 硬盘独立建立 dm-zoned 映射，再使用映射设备创建 Btrfs RAID1。计划覆盖以下场景：
+
+- 创建阵列，监控成员盘健康状态和阵列状态。
+- 应用启动时按物理盘身份恢复各盘映射，核对阵列成员后挂载。
+- 模拟掉盘，验证降级运行、故障盘替换、数据重建和重建后的完整性。
+- 执行 Btrfs Scrub 数据校验，验证添加成员盘后的扩容流程。
+
+后续还将评估两条路线：
+
+- **dm-zoned + mdadm RAID5 + XFS**：测量正常写入、降级写入和重建期间的吞吐量、延迟及重建耗时。
+- **原生 Btrfs Zoned RAID**：核实不同 RAID 配置对 `raid-stripe-tree`、内核配置和 `btrfs-progs` 版本的要求。
+
 ## 许可证
 
 项目使用 [GPL-3.0](LICENSE)。dmzadm 来自 [dm-zoned-tools](https://github.com/westerndigitalcorporation/dm-zoned-tools)，源码位于 `app/compat/source/dm-zoned-tools.tar.gz`。其他工具的来源和版本见 `packaging/`。
