@@ -161,7 +161,7 @@
 
 ## 构建
 
-在仓库根目录执行打包脚本。脚本使用 fnpack 签名，输出 `dist/fn-smr-full-<版本>-x86.fpk`。
+在仓库根目录执行打包脚本。脚本使用 fnpack 签名，输出 `dist/fn-smr-full-<版本>-x86-<Git短哈希>.fpk`。打包时自动读取当前分支 HEAD 的 Git 短哈希（至少 8 位）。
 
 ```bash
 bash package-full.sh
