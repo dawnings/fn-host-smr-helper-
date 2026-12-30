@@ -440,7 +440,13 @@
       label: mounts.length ? '已挂载' : '使用中', key: 'busy', tone: 'muted',
       hint: disk.blocked || '', actions: [], primary: { type: 'detail', label: '查看详情' }
     };
-    if (disk.blocked) return view;
+    if (disk.blocked) {
+      if (disk.serial && !disk.rowKey) {
+        view.actions = ['format'];
+        view.hint = '整盘格式化会清空该盘，可能导致系统无法启动或整个存储空间丢失。';
+      }
+      return view;
+    }
     if (mounts.length) {
       const canUnmount = managed && volume.state === 'mounted';
       return Object.assign(view, {label: '已挂载', key: 'mounted', tone: 'ok',
@@ -1623,9 +1629,12 @@
     if (target && mounts.length) {
       target.textContent += ' · 确认后先卸载 ' + mounts.join('、') + '，再清空整盘。卸载失败将停止。';
     }
-    if (target && !disk.ordinary) {
+    if (target && disk.ordinary && disk.blocked) {
+      target.textContent += ' 整盘格式化可能导致系统无法启动或整个阵列丢失。';
+    }
+    if (target && (!disk.ordinary || state.automount?.mappings?.[disk.name]?.length)) {
       target.textContent += ' 单盘 linear 或 zoned 映射会一并删除。';
-      if (mounts.some(m => /^\/vol[1-9]\d*$/.test(m))) {
+      if (!disk.ordinary && mounts.some(m => /^\/vol[1-9]\d*$/.test(m))) {
         target.textContent += ' 本版本不会删除飞牛存储空间登记，请先在存储管理中处理登记。';
       }
     }
