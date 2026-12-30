@@ -1,6 +1,10 @@
 # Host-SMR 识别（fn-host-smr-helper）
 
+完整版目前提供 x86 预编译包。作者暂无 ARM 实机，尚未进行 ARM 实机测试。需要 ARM 完整版的用户可请 AI 协助适配、编译和打包。
+
 ## 0.2.0 硬盘管理
+
+在「设置 → 环境自检」中可查看工具来源和版本。展开工具可查看调用路径及符号链接目标。
 
 「硬盘」页按 HM-SMR 和普通盘分类，只统计物理盘。普通盘支持带唯一序列号的 SATA、USB 存储和 NVMe 整盘。可选择 EXT4、XFS、Btrfs 或 F2FS，格式化后挂载至 `/vol00`。**整盘格式化会清空已有分区和数据。** 列表按挂载点显示系统盘与存储空间编号，展开可查看分区表和文件系统。普通盘和 HM-SMR 共用「格式化硬盘」窗口与整盘格式化流程。应用根据硬盘类型显示适用的文件系统，自动选择区带参数。
 
@@ -146,7 +150,7 @@
 
 ## 系统要求
 
-- fnOS 1.2.0 及以上，x86-64；系统需提供 `apt-get` 与 `dpkg-query`（dpkg）以及可用软件源。
+- 当前预编译包面向 fnOS 1.2.0 及以上的 x86-64 设备。系统需提供 `apt-get` 与 `dpkg-query`（dpkg）以及可用软件源。
 - Python 3.8 及以上；`install_callback` / `upgrade_callback` 会先检查解释器版本。
 
 依赖分两档，由 `app/bin/install-deps` 安装、后端 `--check-deps` 复核（详见 [app/docs/README.md](app/docs/README.md)）：
@@ -164,6 +168,8 @@
 从 [Releases](https://github.com/dawnings/fn-host-smr-helper/releases) 下载 `.fpk`，在飞牛应用中心使用「手动安装」选择该文件。
 
 ## 构建
+
+如需自行构建 ARM 版，请先阅读 [Rust 后端说明](rs/README.md)。当前打包脚本使用预编译的 x86-64 后端和兼容组件。请为 ARM 适配后端、dmzadm、解析器和工具库，调整打包脚本与 manifest 的架构设置，并在目标设备上验证。
 
 在仓库根目录执行打包脚本。首次构建使用 Docker 的 Debian 12 容器准备 x86-64 工具、动态库和许可证。已有缓存可运行 `bash package-full.sh --reuse-tools`。脚本使用 fnpack 签名，输出 `dist/fn-smr-full-<版本>-x86-<Git短哈希>.fpk`。打包时自动读取当前分支 HEAD 的 Git 短哈希（至少 8 位）。
 

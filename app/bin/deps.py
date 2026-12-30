@@ -207,7 +207,7 @@ DEFAULT_SPECS = (
     },
     {
         "name": "dmzadm",
-        "label": "dm-zoned-tools (随包)",
+        "label": "dm-zoned-tools",
         "flags": (),
         "minimum": None,
         "modes": ("native",),
@@ -354,6 +354,17 @@ def _compat_warning(names):
     return ("缺少兼容层编译工具（{}）：归属识别、成员盘显示与 trimacl 兼容层当前不可用；"
             "不影响安装与磁盘管理，可在设置页「一键补齐依赖」补齐后重试。").format(
         "、".join(names))
+
+
+def tool_location(path, root):
+    """Report the invocation path and the resolved file, including symlinks."""
+    if not path:
+        return {"path": "", "real_path": "", "source": "missing"}
+    path = os.path.abspath(path)
+    actual = os.path.realpath(path)
+    compat = os.path.realpath(Path(root) / "compat")
+    bundled = os.path.commonpath([actual, compat]) == compat
+    return {"path": path, "real_path": actual, "source": "bundled" if bundled else "system"}
 
 
 def _which(name):
@@ -700,7 +711,7 @@ class Deps:
         record = {
             "name": name,
             "label": spec.get("label") or name,
-            "path": path,
+            **tool_location(path, self.root or Path(__file__).resolve().parents[1]),
             "version": _text(version),
             "minimum": _text(minimum),
             "modes": list(spec.get("modes") or ()),

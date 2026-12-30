@@ -1181,6 +1181,25 @@
       '</div>';
   }
 
+  function toolRow(item) {
+    const source = item.source === 'bundled' ? '应用内置' : item.source === 'system' ? '系统安装' : '未找到';
+    const status = item.ok ? '正常' : item.state === 'old' ? '版本低' : item.path ? '异常' : '缺失';
+    const version = item.version ? ' ' + item.version : '';
+    const notes = [];
+    if (item.label && item.label !== item.name) notes.push(item.label);
+    if (item.minimum) notes.push('要求 ≥ ' + item.minimum);
+    if (item.modes?.length) notes.push(item.modes.map(m => m === 'compat-compile' ? '兼容层编译' : m).join(' / '));
+    if (!item.ok) notes.push(item.reason || (item.package ? '需要 ' + item.package : '请重新安装应用'));
+    return '<details class="tool-entry"><summary>' +
+      '<span class="tool-title">' + esc(item.name) + esc(version) + '</span>' +
+      '<span class="badge ' + (item.source === 'bundled' ? 'info' : 'muted') + '">' + source + '</span>' +
+      '<span class="badge ' + (item.ok ? 'ok' : 'warn') + '">' + status + '</span></summary>' +
+      '<div class="tool-info">' +
+      (item.path ? '<div>使用路径 <code>' + esc(item.path) + '</code></div>' : '<div>未找到可用路径</div>') +
+      (item.real_path && item.real_path !== item.path ? '<div>链接目标 <code>' + esc(item.real_path) + '</code></div>' : '') +
+      (notes.length ? '<div>' + esc(notes.join(' · ')) + '</div>' : '') + '</div></details>';
+  }
+
   function renderDeps(data) {
     const box = $('#deps-list');
     if (!box) return;
@@ -1967,23 +1986,7 @@
       box.innerHTML = '<p class="hint">没有拿到工具清单。</p>';
       return;
     }
-    const modeLabels = { 'compat-compile': '兼容层编译' };
-    const rows = tools.map(item => {
-      const ok = item.state === 'ok';
-      const soft = item.tier === 'compat';
-      const need = item.minimum ? item.minimum : '—';
-      const version = item.version ? esc(item.version) : (item.path ? '已安装' : '未安装');
-      const modes = Array.isArray(item.modes) && item.modes.length
-        ? ' · ' + item.modes.map(name => modeLabels[name] || name).join('/') : '';
-      return '<div class="row"><div class="row-main">' +
-        '<strong>' + esc(item.label || item.name) + '</strong>' +
-        '<small>' + version + (soft ? '' : '（要求 ≥ ' + esc(need) + '）') + modes + '</small>' +
-        '</div>' +
-        (ok ? '<span class="badge ok">正常</span>'
-           : soft ? '<span class="badge warn">兼容层缺</span>'
-           : '<span class="badge bad">' + (item.state === 'old' ? '版本低' : '缺失') + '</span>') +
-        '</div>';
-    });
+    const rows = tools.map(toolRow);
     let note = '';
     if (report.host && typeof report.host.tmpFreeMiB === 'number') {
       note = '<p class="hint">临时空间 ' + report.host.tmpFreeMiB + ' MiB；源码编译' +
@@ -2008,6 +2011,7 @@
       const data = await apiFetch('api/deps-status', { cache: 'no-store' });
       endBusy();
       renderToolDeps(data || {});
+      await loadFormatOptions();
     } catch (error) {
       endBusy();
       setNotice(error.message, 'bad');
