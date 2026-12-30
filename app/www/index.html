@@ -14,7 +14,7 @@
       <span class="mark" aria-hidden="true">H</span>
       <div class="brand-text">
         <h1>HM-SMR助手</h1>
-        <p class="sub">看清状态，一步完成</p>
+        <p class="sub">HM-SMR 硬盘识别与外置卷管理</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -54,7 +54,7 @@
         <div id="overview-disks" class="task-list"></div>
         <div id="overview-empty" class="all-clear" hidden>
           <span class="all-clear-mark" aria-hidden="true">✓</span>
-          <div><strong>没有待处理事项</strong><p>硬盘状态正常，可以直接使用已挂载空间。</p></div>
+          <div><strong>没有待处理事项</strong><p>可在「硬盘」页查看挂载状态。</p></div>
         </div>
       </section>
 
@@ -63,7 +63,6 @@
         <div class="quick-list">
           <button type="button" class="quick-link" data-goto="disks"><span><strong>管理硬盘</strong><small>状态、挂载与格式化</small></span><span aria-hidden="true">›</span></button>
           <button type="button" class="quick-link" data-identify><span><strong>识别新硬盘</strong><small>接入后扫描一次</small></span><span aria-hidden="true">›</span></button>
-          <button type="button" class="quick-link" data-goto="settings"><span><strong>自动服务与链路</strong><small>开机识别、ALPM</small></span><span aria-hidden="true">›</span></button>
         </div>
       </aside>
     </div>
@@ -80,11 +79,15 @@
 
   <section id="page-disks" class="page" role="tabpanel" aria-labelledby="tab-disks" hidden>
     <div class="page-heading">
-      <div><h2>硬盘</h2><p class="hint">每块盘只占一行；点展开查看技术参数与全部操作。</p></div>
+      <div><h2>硬盘</h2><p class="hint">切换硬盘类型，展开硬盘查看设备信息和可用操作。</p></div>
       <div class="btn-row">
         <button type="button" class="btn quiet" id="refresh-btn">刷新</button>
         <button type="button" class="btn primary" id="identify-btn">识别新硬盘</button>
       </div>
+    </div>
+    <div class="format-tabs" role="tablist" aria-label="硬盘类型">
+      <button type="button" role="tab" class="format-tab active" data-kind="hm" aria-selected="true" aria-controls="disk-table">HM-SMR</button>
+      <button type="button" role="tab" class="format-tab" data-kind="ordinary" aria-selected="false" aria-controls="disk-table">普通盘</button>
     </div>
     <div class="disk-columns" aria-hidden="true"><span>硬盘</span><span>状态</span><span>容量</span><span>用途 / 位置</span><span>操作</span></div>
     <div id="disk-table" class="disk-list"></div>
@@ -95,7 +98,6 @@
       <div class="fold-body">
         <p class="hint">先试「识别新硬盘」。仍不识别时再用以下方式；复位期间对应端口可能短暂断开。</p>
         <div class="btn-row">
-          <button type="button" class="btn" id="identify-force-btn">强制尝试</button>
           <button type="button" class="btn" id="port-identify-btn">按端口识别…</button>
         </div>
       </div>
@@ -114,53 +116,25 @@
   </section>
 
   <section id="page-settings" class="page settings-page" role="tabpanel" aria-labelledby="tab-settings" hidden>
-    <div class="page-heading"><div><h2>设置</h2><p class="hint">常用开关直接显示，高级排障选项按需展开。</p></div></div>
-    <section class="card-block settings-primary">
-      <div class="section-head tight"><div><h2>自动服务</h2><p class="hint">控制开机后的自动行为，不影响当前已挂载空间。</p></div></div>
-      <div id="service-list" class="rows"></div>
-    </section>
-
-    <details class="fold settings-group" id="link-fold">
-      <summary><span><strong>链路策略</strong><small>ALPM 与 SATA 电源管理</small></span></summary>
-      <div class="fold-body"><div id="link-policy" class="rows"></div></div>
-    </details>
-    <details class="fold settings-group" id="controller-fold">
-      <summary><span><strong>控制器兼容策略</strong><small>NCQ、32 位 DMA · 高级</small></span></summary>
-      <div class="fold-body"><p class="hint">一般保持默认；修改后重启生效。</p><div id="controller-list" class="rows"></div></div>
-    </details>
+    <div class="page-heading"><div><h2>设置</h2><p class="hint">检查并安装环境依赖，核对已登记的外置卷。</p></div></div>
     <details class="fold settings-group" id="deps-fold">
-      <summary><span><strong>环境自检</strong><small>依赖与兼容能力诊断</small></span></summary>
+      <summary><span><strong>环境自检与安装</strong><small>依赖与兼容能力诊断</small></span></summary>
       <div class="fold-body">
         <div id="deps-list" class="dep-list"></div>
         <div class="deps-toolbar">
-          <p class="hint" id="deps-tool-summary">格式化工具一展开就检查。</p>
+          <p class="hint" id="deps-tool-summary">正在检查环境依赖…</p>
           <div class="btn-row">
             <button type="button" class="btn small" id="deps-check-btn">重新检查</button>
             <button type="button" class="btn small primary" id="deps-install-btn" disabled>一键补齐依赖</button>
           </div>
         </div>
-        <div id="deps-progress" class="deps-progress" hidden></div>
         <div id="deps-tools" class="rows"></div>
-      </div>
-    </details>
-    <details class="fold settings-group" id="reconcile-fold">
-      <summary><span><strong>卷记录重建</strong><small>volumes.json 丢失或损坏时的恢复 · 高级</small></span></summary>
-      <div class="fold-body">
-        <p class="hint">卷记录写在应用数据目录，格式化时生成。它丢失后挂载仍能工作，但开机不会自动挂回、也无法清理飞牛原生空间。下面可以从机器实际状态重新推导。</p>
-        <div class="section-head tight">
-          <p class="hint" id="reconcile-summary">展开后自动检查。</p>
-          <div class="btn-row">
-            <button type="button" class="btn small" id="reconcile-check-btn">检查</button>
-            <button type="button" class="btn small primary" id="reconcile-apply-btn" disabled>按检查结果重建</button>
-          </div>
-        </div>
-        <div id="reconcile-list" class="rows"></div>
+
       </div>
     </details>
     <details class="fold settings-group" id="managed-fold">
-      <summary><span><strong>登记维护</strong><small><span id="managed-count" class="caption">—</span> · 高级</small></span></summary>
+      <summary><span><strong>已登记外置卷</strong><small><span id="managed-count" class="caption">—</span></small></span></summary>
       <div class="fold-body">
-        <div class="section-head tight"><p class="hint">只补回可安全识别的飞牛原生登记，不会格式化。</p><button type="button" class="btn small" id="rebuild-btn">重建登记</button></div>
         <div id="managed-list" class="rows"></div>
       </div>
     </details>
@@ -169,54 +143,30 @@
   <footer class="footer"><span>HM-SMR助手 · 铁流</span><span id="version" class="mono">版本 —</span></footer>
 </div>
 
+<dialog id="deps-console" class="dialog wide" tabindex="-1">
+  <div class="dialog-head"><h2>补齐依赖</h2><button type="button" class="icon-btn" data-close="deps-console" aria-label="关闭">×</button></div>
+  <div class="dialog-body">
+    <p class="hint" id="deps-console-state">准备开始……</p>
+    <pre class="console" id="deps-console-log"></pre>
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="deps-console-close" data-close="deps-console" disabled>关闭</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="help" class="dialog" tabindex="-1">
   <div class="dialog-head"><h2>使用指南</h2><button type="button" class="icon-btn" data-close="help" aria-label="关闭">×</button></div>
   <div class="dialog-body help-copy">
     <h3>怎么用</h3>
-    <p>概览只列要处理的事。每块盘一行，右边那个按钮就是当前该做的操作，技术参数和危险操作收在行内，点开才显示。</p>
+    <p>接入硬盘后，点击「识别新硬盘」。展开硬盘行可查看设备信息和可用操作。</p>
 
     <h3>选哪种格式</h3>
-    <p>格式化弹窗分两个页签，问的其实是「这块盘归谁管」。飞牛空间会出现在飞牛「存储空间管理」里，能被飞牛 App、共享、权限识别，挂载点是 /vol&lt;N&gt;；外置格式挂到 /vol00，由本应用管理，飞牛看不到。</p>
-    <table class="help-table">
-      <tr><th>格式</th><th>位置</th><th>适合</th><th>限制</th></tr>
-      <tr><td>飞牛空间（XFS）</td><td>/vol&lt;N&gt;</td><td>影视库、备份、大文件长期存放，可反复增删</td><td>无团队空间、无容量限额</td></tr>
-      <tr><td>飞牛空间（F2FS）</td><td>/vol&lt;N&gt;</td><td>照片、文档、代码这类大量小文件</td><td>无团队空间、无容量限额；14T 的 HC620 上预占约 190 GB</td></tr>
-      <tr><td>飞牛空间（BTRFS 区带）</td><td>/vol&lt;N&gt;</td><td>要团队空间或容量限额、以写入为主（监控、素材入库）</td><td>填到约 65% 后再删会死锁</td></tr>
-      <tr><td>飞牛空间（BTRFS）</td><td>/vol&lt;N&gt;</td><td>要团队空间、又会反复删改的库</td><td>写入慢，大文件复制明显变慢</td></tr>
-      <tr><td>XFS / F2FS（zoned）</td><td>/vol00</td><td>同对应的飞牛空间，但不需要飞牛共享与权限</td><td>飞牛 App、共享看不到</td></tr>
-      <tr><td>Btrfs（zoned）</td><td>/vol00</td><td>只写不删的长期归档</td><td>填到约 65% 后再删会死锁</td></tr>
-      <tr><td>zonefs</td><td>/vol00</td><td>写一次、读很多的固定归档</td><td>不能删文件；容量只有 128.7 GiB</td></tr>
-    </table>
-    <p>拿不准就选<b>飞牛空间（XFS）</b>：覆盖面最广，只有团队空间和容量限额用不了。盘上主要是小文件就换 F2FS。要团队空间就从两种 BTRFS 里选。</p>
-
-    <h3>团队空间和容量限额</h3>
-    <p>飞牛建团队空间、设容量限额时都会调限额函数，那个函数只认 btrfs 和 ext4。所以在 XFS、F2FS 空间上这两项用不了，普通用户目录、共享、读写删都不受影响。</p>
-    <p>要团队空间只能选 btrfs，两条路各有代价：</p>
-    <table class="help-table">
-      <tr><th>你的情况</th><th>选</th><th>代价</th></tr>
-      <tr><td>会反复增删（影视库、素材反复替换）</td><td>飞牛空间（BTRFS）</td><td>写入慢，大文件复制明显变慢</td></tr>
-      <tr><td>只写不删（监控、归档）</td><td>飞牛空间（BTRFS 区带）</td><td>填到约 65% 后再删会死锁</td></tr>
-    </table>
-
-    <h3>挂载、改名、卸载</h3>
-    <p>外置卷在这里挂载或解除链接。解除前先关掉正在用这个目录的程序和共享，占用着会失败并提示原因。外置卷可以自定义 /vol00 下的目录名，也能随时改名：只换目录名，不动盘上数据。</p>
-    <p>飞牛空间的挂载点由飞牛管，改名和卸载都在飞牛「存储空间管理」里做。</p>
-
-    <h3>飞牛空间装好之后</h3>
-    <p>空间会出现在飞牛「存储空间管理」，显示为 /vol&lt;N&gt;。硬盘页也会把这块盘认作它的成员盘，不再是「未使用」。这是安装时自动注入的兼容层在起作用（界面上「飞牛硬盘归属」显示「已启用（内置）」），它修掉「已损坏」误报、把成员盘认回来、让 trimacl 权限位在 XFS / F2FS 上也能用。</p>
-    <p><b>别点飞牛的「尝试修复」。</b>它会跑 LVM/mdadm 命令，而这个空间的文件系统直接建在裸盘上，那些命令会毁掉文件系统。兼容层已经把这个按钮置灰，在别的界面看到也别点。</p>
-    <p>映射失效时（比如异常断电）点「恢复映射」，按序列号重建后挂回原位，数据不动。</p>
-
-    <h3>重装系统后恢复</h3>
-    <p>重装飞牛只清系统盘，数据盘和上面的文件系统不受影响。装好本应用后：</p>
-    <p><b>外置卷</b>：飞牛一般会把盘自动挂到 /vol00/&lt;型号&gt;，在硬盘页点「登记」即可接管，数据原样。</p>
-    <p><b>飞牛空间</b>：盘上是 xfs / f2fs / btrfs，点「恢复为飞牛空间」，应用会读盘上的文件系统类型，重建映射、登记到飞牛、挂载。不做格式化，不写盘上任何数据。</p>
-    <p>恢复出来的 /vol 编号可能和重装前不一样（比如原来是 /vol5，现在分到 /vol6）。飞牛的共享和用户是系统盘上的东西，重装后本来就要重建；盘上的权限数据不受影响，重新建共享即可。</p>
-    <p>盘上是 LVM 或 RAID 时不要用这个功能 —— 那是飞牛自己建的存储空间，用飞牛「存储空间管理」恢复。</p>
-    <h3>盘掉了先查供电</h3>
-    <p>HC620 这类 14TB 企业盘启动电流大，对电源瞬态敏感。背板供电不足会随机掉盘，同时刷大量 CRC 错误。</p>
-    <p>判断方法：<b>Power_Cycle_Count 在涨，但盘侧 CRC 不涨、驱动也不报 reset</b> —— 那是掉电不是线的问题，换线没用，查电源和背板。一块扩展卡挂多块盘时，同时上电的浪涌是最大压力点。</p>
-
+    <p>普通盘可整盘格式化为 EXT4、XFS、Btrfs 或 F2FS，挂载到 /vol00。格式化会清空该盘的所有分区及数据。</p>
+    <p>Btrfs（Zoned）直接使用硬盘区带。Btrfs（dm-zoned）在映射设备上创建普通 Btrfs，需要内核支持 dm-zoned。另可选择 XFS、F2FS 或 zonefs。</p>
+    <h3>启动时自动挂载</h3>
+    <p>应用启动时会扫描硬盘，挂载已登记且就绪的外置卷，并按需恢复 dm-zoned 映射。稍后接入的硬盘可在「硬盘」页手动识别和挂载。</p>
+    <h3>修改挂载点和卸载</h3>
+    <p>外置卷挂载在 /vol00 下。选择「修改挂载点」可更改目录名。卸载前请关闭正在访问该目录的程序，再点击「解除链接」。</p>
     <h3>格式化风险</h3>
     <p>格式化会清空整块盘，无法恢复，必须输入完整序列号确认。</p>
   </div>
@@ -229,10 +179,6 @@
       <p id="format-target" class="format-target mono"></p>
       <div class="danger-note">格式化会清空整块盘且无法恢复。请核对目标硬盘，并输入完整序列号确认。</div>
       <div class="field"><span>选择存储格式</span>
-        <div class="format-tabs" role="tablist" aria-label="存储位置">
-          <button type="button" role="tab" class="format-tab" data-format-tab="fnos" aria-selected="false">飞牛空间</button>
-          <button type="button" role="tab" class="format-tab" data-format-tab="external" aria-selected="true">外置存储</button>
-        </div>
         <div id="format-modes" class="format-modes" role="radiogroup" aria-label="存储格式"></div><p id="format-modes-note" class="hint"></p></div>
       <label class="field">输入完整序列号确认<input id="format-confirm" autocomplete="off" spellcheck="false" placeholder="粘贴或输入硬盘序列号"></label>
       <label class="field" id="format-mount-field">自定义挂载目录名（可选）<input id="format-mount-name" autocomplete="off" spellcheck="false" placeholder="留空则自动用「型号_序列号」"><span class="hint">最终挂载到 /vol00/&lt;这个名字&gt;，只影响目录名，不影响数据。</span></label>
@@ -248,7 +194,7 @@
 
 <dialog id="port-dialog" class="dialog" tabindex="-1">
   <form id="port-form" class="dialog-form">
-    <div class="dialog-head"><h2>按端口强制识别</h2><button type="button" class="icon-btn" data-close="port-dialog" aria-label="关闭">×</button></div>
+    <div class="dialog-head"><h2>按端口识别</h2><button type="button" class="icon-btn" data-close="port-dialog" aria-label="关闭">×</button></div>
     <div class="dialog-body">
       <p class="hint">会对选中端口做一次复位，尝试捕获新的 ZAC 签名。请确认目标盘接在该端口。</p>
       <label class="field">SATA 端口<select id="port-select" required></select></label>
@@ -257,16 +203,6 @@
   </form>
 </dialog>
 
-<dialog id="deps-console" class="dialog wide" tabindex="-1">
-  <div class="dialog-head"><h2>补齐依赖</h2><button type="button" class="icon-btn" data-close="deps-console" aria-label="关闭">×</button></div>
-  <div class="dialog-body">
-    <p class="hint" id="deps-console-state">准备开始……</p>
-    <pre class="console" id="deps-console-log"></pre>
-    <div class="dialog-actions">
-      <button type="button" class="btn" id="deps-console-close" data-close="deps-console" disabled>关闭</button>
-    </div>
-  </div>
-</dialog>
 
 <noscript><p class="hint">需要启用 JavaScript 才能使用这个页面。</p></noscript>
 <script src="app.js"></script>

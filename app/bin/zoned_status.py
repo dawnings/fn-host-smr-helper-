@@ -1,5 +1,6 @@
 """Read and trigger reclaim for registered, verified dm-zoned mappings."""
 
+from pathlib import Path
 import fcntl
 import json
 import re
@@ -22,19 +23,16 @@ def command(*args):
 
 
 def mappings(var):
-    try:
-        records = json.loads((var / "config.json").read_text())["disks"]
-    except FileNotFoundError:
-        return {}
-    registered = {r["dm"]: r["serial"] for r in records
-                  if isinstance(r.get("dm"), str) and NAME.fullmatch(r["dm"])
-                  and isinstance(r.get("serial"), str) and r["serial"]}
+    from force_initialize import volumes, DM_BTRFS
+    registered = {r["dm"]: serial for serial, r in volumes(var).items()
+                  if isinstance(r, dict) and r.get("mode") == DM_BTRFS
+                  and r.get("dm") == "SMR_" + serial and NAME.fullmatch(r["dm"])}
     if not registered:
         return {}
     tree = json.loads(command("lsblk", "-J", "-o", "NAME,TYPE,SERIAL,ZONED"))["blockdevices"]
     live = {child["name"]: disk["serial"] for disk in tree
             if disk["type"] == "disk" and disk["zoned"] == "host-managed"
-            for child in disk.get("children", []) if child["type"] == "dmz"}
+            for child in disk.get("children", []) if child["name"] in registered}
     result = {}
     for line in command("dmsetup", "status", "--noflush", "--target", "zoned").splitlines():
         match = STATUS.fullmatch(line.strip())
@@ -51,7 +49,7 @@ def mappings(var):
 def reclaim(var, serial):
     if not isinstance(serial, str) or not serial:
         raise ValueError("请选择已登记的硬盘。")
-    with open("/run/smr-manager.lock", "a") as guard:
+    with open(Path(var) / "smr-manager.lock", "a") as guard:
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:

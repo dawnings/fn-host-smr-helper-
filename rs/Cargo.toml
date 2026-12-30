@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/sys", "crates/core", "crates/fn-host-smr"]
 
 [workspace.package]
-version = "0.1.21"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 

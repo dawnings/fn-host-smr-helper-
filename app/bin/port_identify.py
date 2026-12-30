@@ -99,7 +99,7 @@ def identify(root, var, sysfs, port_id):
     release = os.uname().release
     loaded = sysfs / "module/smr_sata"
 
-    with open("/run/smr-manager.lock", "a") as lock, tempfile.TemporaryDirectory(dir=var) as tmp:
+    with open(Path(var) / "smr-manager.lock", "a") as lock, tempfile.TemporaryDirectory(dir=var) as tmp:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:

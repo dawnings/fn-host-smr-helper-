@@ -572,9 +572,9 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
         assert_eq!(value["csrf"], serde_json::json!("token-abc"));
         assert!(value["version"].is_string());
-        assert!(value["services"].is_object());
+        assert!(value.get("services").is_none());
         assert!(value["disks"].is_array());
-        assert!(value["controllers"].is_array());
+        assert!(value["dependencies"]["items"].is_array());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -593,7 +593,7 @@ mod tests {
         );
         assert_eq!(response.status, 400);
         let value: serde_json::Value = serde_json::from_slice(&response.body).expect("json");
-        assert!(value["error"].as_str().unwrap_or("").contains("请选择硬盘"));
+        assert!(value["error"].as_str().unwrap_or("").contains("不支持该操作"));
         let _ = fs::remove_dir_all(&root);
     }
 

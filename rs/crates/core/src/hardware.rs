@@ -40,7 +40,6 @@ impl Port {
 /// 一个 AHCI 控制器。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Controller {
-    /// 稳定身份，用于 /etc/smr-manager/controllers 与前端 policy 请求。
     pub identity: String,
     /// 驱动名，通常是 ahci。
     pub driver: String,

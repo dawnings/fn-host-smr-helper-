@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """网关暴露面的安全不变量。
 
-这个 socket 前面是 root 级操作（dmsetup、mount、psql），一旦漏掉鉴权就是
+这个 socket 前面是 root 级操作（dmsetup、mount），一旦漏掉鉴权就是
 本地提权。用静态检查把几条关键性质钉住，避免以后加接口时漏掉。
 """
 
@@ -36,13 +36,10 @@ check("只有 AF_UNIX", src.count("socket.AF_UNIX") >= 1)
 print()
 print("== 每个改状态的接口都校验 CSRF ==")
 MUTATING = {
-    "enable_association": "association-enable",
-    "release_empty_mapping": "release-empty-mapping",
-    "format_mount_route": "format-mount",
-    "reconcile_apply_route": "reconcile-apply",
     "deps_install_route": "deps-install",
-    "repair_mapping_route": "repair-mapping",
-    "link_policy_route": "link-policy",
+    "initialize_selected": "initialize-selected",
+    "port_identify": "port-identify",
+    "format_mount_route": "format-mount",
 }
 lines = src.split(chr(10))
 for name in MUTATING:
@@ -77,9 +74,7 @@ check("有收紧函数", "def restrict_socket" in src)
 check("收紧的是网关 socket", 'restrict_socket(gateway' in src)
 # 上游 app.sock 归后端，不能改别人的权限：只允许 describe（只读）。
 check("不 chmod 上游 socket", 'restrict_socket(upstream' not in src)
-check("不 chmod 上游 socket（reload 里也一样）",
-      'restrict_socket(self.upstream' not in src)
-check("reload 里只做只读观察", 'describe_socket(self.upstream' in src)
+check("上游 socket 只读观察", 'describe_socket(upstream, "backend socket")' in src)
 check("有只读观察函数", "def describe_socket" in src)
 check("只读观察不改权限", "chmod" not in src[src.index("def describe_socket"):src.index("def peer_credential")])
 check("不再继承上游权限", "gateway.chmod(mode)" not in src)

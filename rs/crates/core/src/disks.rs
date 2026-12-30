@@ -309,7 +309,11 @@ pub fn enumerate_with(
         let mut fstype = None;
         if let Some(dev) = major_minor.as_deref() {
             for mount in &mounts {
-                if mount.major_minor == dev {
+                // Btrfs mountinfo may report a synthetic 0:N device number.
+                if mount.major_minor == dev || (mount.fstype == "btrfs" &&
+                    (mount.source == format!("/dev/{name}") ||
+                     mount.source.strip_prefix("/dev/mapper/").is_some_and(|alias|
+                        read_attr(&dir, "dm/name").as_deref() == Some(alias)))) {
                     mount_points.push(mount.mount_point.clone());
                     if fstype.is_none() {
                         fstype = Some(mount.fstype.clone());
