@@ -428,15 +428,6 @@ def _assert_idle(device):
                            "（fuser -m {}）。".format(device))
 
 
-def _release_device(device):
-    """Unmount everything on the device, then make sure nothing holds it."""
-    for mountpoint in _mountpoints(device):
-        result = run(["umount", "--", mountpoint], check=False)
-        if result.returncode:
-            run(["umount", "--lazy", "--", mountpoint])
-    _assert_idle(device)
-
-
 def _dm_mapped(dm):
     if Path("/dev/mapper", dm).exists():
         return True
@@ -470,7 +461,7 @@ def _read_uuid(target, mode):
 
 
 def _format_native(device, serial, model, mode, dm, root):
-    _release_device(device)
+    _assert_idle(device)
     _stop_old_volume(dm)
     dmzadm = str(Path(root) / "compat" / "dmzadm")
     run([dmzadm, "--stop", device], check=False)
@@ -500,7 +491,7 @@ def _format_native(device, serial, model, mode, dm, root):
 
 def _format_zoned(device, serial, model, mode, dm, root):
     """Format the bare zoned device, skipping dm-zoned entirely."""
-    _release_device(device)
+    _assert_idle(device)
     _drop_dm_zoning(device, dm, root)
     # by-id path, so the filesystem and its mount survive a reboot with a
     # different /dev/sdX assignment.
@@ -1056,7 +1047,7 @@ def _format_fnos_space(device, serial, model, var, mode=FNOS_XFS):
     is undone before the exception leaves; the returned rollback exists so the
     caller can also undo the work if writing volumes.json fails afterwards.
     """
-    _release_device(device)
+    _assert_idle(device)
     for name in _fnos_stale_mappings(device):
         run(["dmsetup", "remove", name], check=False)
     _fnos_teardown(var, serial)
@@ -1911,7 +1902,7 @@ def remount_volume(var, serial, requested=None):
 
 
 def initialize(var, root, serial, device_name, model, mode, confirm,
-               mount_name=None):
+               mount_name=None, confirmed_mounts=None):
     if not isinstance(serial, str) or not serial or confirm != serial:
         raise ValueError("请准确输入所选硬盘的完整序列号。")
     mode = normalize_mode(mode)
@@ -1920,12 +1911,19 @@ def initialize(var, root, serial, device_name, model, mode, confirm,
         raise ValueError("请选择格式化用途。")
     if not choice["available"]:
         raise ValueError(choice["reason"] or "所选格式化方式当前不可用。")
-    device = _selected_device(device_name, serial)
     dm = f"SMR_{serial}"
     var, root = Path(var), Path(root)
 
     with open(LOCK_PATH, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        import plain
+        device = _selected_device(device_name, serial)
+        plain.prepare_hm(device_name, serial, confirmed_mounts)
+        if mode not in FNOS_MODES:
+            entry = _volumes_for_ownership(var).get(serial)
+            if _record_mode(entry) in FNOS_MODES:
+                _delete_mount_row(var, serial, entry)
+                _forget_volume(var, serial)
         journal_path = _journal(var, serial, "running", "按页面选中的设备重建存储")
         rollback = None
         try:

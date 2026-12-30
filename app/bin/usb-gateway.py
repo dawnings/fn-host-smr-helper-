@@ -697,8 +697,7 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get("serial"), payload.get("device"),
                     payload.get("model") or "Host-SMR", payload.get("mode"),
                     payload.get("confirm"), payload.get("mount_name"),
-                    **({"confirmed_mounts": payload.get("confirmed_mounts")}
-                       if initialize_disk is plain.initialize else {}),
+                    confirmed_mounts=payload.get("confirmed_mounts"),
                 )
                 reload_error = ""
                 try:

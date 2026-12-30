@@ -700,11 +700,8 @@
 
   function statusHint(status) {
     if (status.reason) return status.reason;
-    /* 有挂载点却没有登记：这是飞牛自己挂上的盘，我们既不能挂也不能卸，
-       必须先登记。不说明的话页面只剩「查看详情」，用户无从下手。 */
     if (status.mounts.length && !status.mode && !status.dmMode) {
-      return '这块盘已经挂载，但本应用还没有它的记录，所以暂时只能查看。' +
-        '点「登记此挂载」把当前的挂载点登记下来，之后就能挂载、解除链接和格式化。';
+      return '这块盘已挂载但尚未登记。若要保留数据，请勿格式化。';
     }
     const family = statusFamily(status);
     const hints = {
@@ -726,7 +723,7 @@
           ? '盘不在机器上，或 dm 映射没能重建。检查链路后点「挂载使用」重试；开机服务也会在下次开机时重建。'
           : '底层设备号已失效。按序列号重建映射可保留数据，修复时空间短暂不可用。',
       inactive: 'dm-zoned 映射或卷没有启动，恢复映射后再继续使用。',
-      busy: '这块盘正被其他用途占用，先不要格式化或挂载。',
+      busy: '请先关闭使用该盘的程序。共享卷请先释放，系统盘需离线处理。',
       unknown: '两个数据源都没有这块盘的格式记录，不能安全推断用途。',
       error: '状态不完整或后端报告异常；在原因明确前不会提供挂载操作。'
     };
@@ -1363,7 +1360,9 @@
 
   function diskActionsHtml(disk, status) {
     const primary = primaryOf(disk, status);
-    return mappingButtons(disk, status) + actionsOf(status).map(type => {
+    const actions = actionsOf(status).slice();
+    if (!disk.ordinary && disk.serial && disk.name && !actions.includes('format')) actions.push('format');
+    return mappingButtons(disk, status) + actions.map(type => {
       let disabled = isBusy();
       let reason = '';
       if (type === 'release' && (status.mounts.length || !status.mapped)) {
@@ -2587,8 +2586,16 @@
     if (nameField) nameField.value = '';
     const target = $('#format-target');
     if (target) target.textContent = [disk.model || disk.name || '未知型号', disk.serial || '序列号未知', sizeText(disk.size)].join(' · ');
-    if (target && disk.ordinary && disk.mounts.length) {
-      target.textContent += ' · 确认后先卸载 ' + disk.mounts.join('、') + '，再清空整盘。卸载失败将停止。';
+    const mounts = statusOf(disk).mounts;
+    state.formatMounts = mounts.slice();
+    if (target && mounts.length) {
+      target.textContent += ' · 确认后先卸载 ' + mounts.join('、') + '，再清空整盘。卸载失败将停止。';
+    }
+    if (target && !disk.ordinary) {
+      target.textContent += ' 单盘 linear 或 zoned 映射会一并删除。';
+      if (mounts.some(m => /^\/vol[1-9]\d*$/.test(m))) {
+        target.textContent += ' 请先解除未由本应用管理的飞牛空间登记。';
+      }
     }
     // 预设优先（表格/详情页入口），否则沿用这块盘现有的模式，最后用推荐项。
     const wanted = preset || statusOf(disk).mode || (disk.ordinary ? 'ext4' : '');
@@ -2652,7 +2659,7 @@
         model: disk.model,
         mode: mode,
         confirm: value,
-        confirmed_mounts: disk.ordinary ? disk.mounts : undefined,
+        confirmed_mounts: state.formatMounts,
         mount_name: mountName || undefined
       });
       await refresh(true);

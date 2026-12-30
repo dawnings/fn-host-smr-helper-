@@ -24,7 +24,7 @@ def lock_path(var):
     return getattr(fmt, "LOCK_PATH", Path(var) / "smr-manager.lock")
 
 
-def inventory():
+def inventory(include_hm=False):
     report = json.loads(fmt.run(["lsblk", "-J", "-b", "-o", COLUMNS], timeout=15).stdout)
     disks = []
     mappings = {}
@@ -55,7 +55,8 @@ def inventory():
                     mappings.setdefault(name, []).append({
                         "kernel": dev["kname"], "name": dev["name"],
                         "mounted": bool(mounts or dev.get("children"))})
-        if disk.get("zoned") not in ("none", "host-aware"):
+        hm = disk.get("zoned") == "host-managed"
+        if disk.get("zoned") not in ("none", "host-aware") and not (include_hm and hm):
             continue
         reason = ""
         if disk.get("ro") or not disk.get("size"):
@@ -67,11 +68,11 @@ def inventory():
         elif any(len(owners[m]) > 1 for m in mounts) or any(
                 len(btrfs_members.get(d.get("uuid"), ())) > 1 for d in [disk, *descendants]):
             reason = "多块硬盘共用此存储空间，请先在存储管理中释放该盘，再刷新。"
-        elif mapped or any(d.get("fstype") in ("linux_raid_member", "LVM2_member", "zfs_member", "swap", "crypto_LUKS")
+        elif (mapped and not (hm and len(mapped) == 1 and mappings.get(name))) or any(d.get("fstype") in ("linux_raid_member", "LVM2_member", "zfs_member", "swap", "crypto_LUKS")
                            for d in [disk, *descendants]):
             reason = "请先释放映射、阵列、交换空间或卷组占用，再刷新。"
         protected = bool(reason)
-        disks.append({"ordinary": True, "name": name, "id": "/dev/" + name, "serial": serial,
+        disks.append({"ordinary": not hm, "name": name, "id": "/dev/" + name, "serial": serial,
                       "model": disk.get("model") or name, "size": disk.get("size") or 0,
                       "mounts": mounts, "fstype": disk.get("fstype") or "",
                       "pttype": disk.get("pttype") or "", "filesystems": filesystems,
@@ -84,7 +85,8 @@ def inventory():
             item["blocked"] = "序列号重复，无法唯一识别硬盘。"
         if not item["serial"] or duplicate:
             item["rowKey"] = "device:" + item["name"]
-    return {"ordinary": disks, "mappings": mappings}
+    return {"ordinary": [d for d in disks if d["ordinary"]], "mappings": mappings,
+            "hm": [d for d in disks if not d["ordinary"]]}
 
 
 def initialize(var, root, serial, device_name, model, mode, confirm, mount_name=None, confirmed_mounts=None):
@@ -138,14 +140,46 @@ def remove_mapping(var, payload):
                       and r["name"] == payload.get("mapping")), None)
         if not entry or entry["mounted"]:
             raise ValueError("映射已变化或仍在使用，请卸载后刷新。")
-        path = SYS_BLOCK / entry["kernel"]
-        if {p.name for p in (path / "slaves").iterdir()} != {name}:
-            raise ValueError("只能删除当前单盘的直接映射。")
-        if fmt.run(["lsblk", "-dn", "-o", "SERIAL", "/dev/" + name]).stdout.strip() != serial:
-            raise ValueError("物理盘已变化，请刷新。")
-        target = "/dev/" + entry["kernel"]
-        lines = fmt.run(["dmsetup", "status", "--noflush", target]).stdout.splitlines()
-        if not lines or any(len(line.split()) < 3 or line.split()[2] not in ("linear", "zoned") for line in lines):
-            raise ValueError("仅支持删除 linear 或 zoned 映射。")
+        target = _mapping_target(name, serial, entry)
         fmt.run(["dmsetup", "remove", target])
         return {"message": "已删除当前映射，未清除磁盘数据和卷记录。"}
+
+
+def _mapping_target(name, serial, entry):
+    path = SYS_BLOCK / entry["kernel"]
+    if {p.name for p in (path / "slaves").iterdir()} != {name}:
+        raise ValueError("只能删除当前单盘的直接映射。")
+    if fmt.run(["lsblk", "-dn", "-o", "SERIAL", "/dev/" + name]).stdout.strip() != serial:
+        raise ValueError("物理盘已变化，请刷新。")
+    target = "/dev/" + entry["kernel"]
+    lines = fmt.run(["dmsetup", "status", "--noflush", target]).stdout.splitlines()
+    if not lines or any(len(line.split()) < 3 or line.split()[2] not in ("linear", "zoned") for line in lines):
+        raise ValueError("仅支持删除 linear 或 zoned 映射。")
+    return target
+
+
+def prepare_hm(name, serial, confirmed_mounts):
+    """Called with the format lock held. Only release the confirmed single disk."""
+    def snapshot():
+        report = inventory(include_hm=True)
+        disk = next((d for d in report["hm"] if d["name"] == name and d["serial"] == serial), None)
+        if not disk or disk["blocked"]:
+            raise ValueError(disk["blocked"] if disk else "硬盘已变化，请刷新。")
+        return disk["mounts"], report["mappings"].get(name, [])
+
+    mounts, mappings = snapshot()
+    if sorted(confirmed_mounts or []) != mounts:
+        raise ValueError("挂载点已变化，请刷新后重新确认。")
+    if mappings:
+        _mapping_target(name, serial, mappings[0])
+    for point in sorted(mounts, key=len, reverse=True):
+        fmt.run(["umount", "--", point])
+    if mounts or mappings:
+        remaining, current = snapshot()
+        if remaining or [(m["kernel"], m["name"]) for m in mappings] != [
+                (m["kernel"], m["name"]) for m in current]:
+            raise ValueError("卸载后设备仍被占用或映射已变化，已停止格式化。")
+        if current:
+            target = _mapping_target(name, serial, current[0])
+            fmt.run(["dmsetup", "remove", target])
+            fmt.run(["udevadm", "settle", "--timeout=10"], check=False)
