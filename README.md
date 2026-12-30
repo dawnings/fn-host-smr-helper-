@@ -37,7 +37,7 @@ rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 bash packaging/build.sh
 ```
 
-脚本在临时 Debian 容器中准备两套工具，按架构将 Rust 后端和相应的工具、库、许可证一起打入 `dist/` 中的两个 FPK，文件名为 `fn-smr-lite-<版本>-x86.fpk` 和 `fn-smr-lite-<版本>-arm.fpk`。已生成工具时可用 `bash packaging/build.sh --reuse-tools`。请使用该脚本打包，直接对项目根目录运行 fnpack 不会组装双架构依赖。
+脚本在临时 Debian 容器中准备两套工具，按架构将 Rust 后端和相应的工具、库、许可证一起打入 `dist/` 中的两个 FPK，文件名为 `fn-smr-lite-<版本>-x86-<Git短哈希>.fpk` 和 `fn-smr-lite-<版本>-arm-<Git短哈希>.fpk`。打包时自动读取当前分支 HEAD 的 Git 短哈希（至少 8 位）。已生成工具时可用 `bash packaging/build.sh --reuse-tools`。请使用该脚本打包，直接对项目根目录运行 fnpack 不会组装双架构依赖。
 
 ## 测试
 

@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export COPYFILE_DISABLE=1
+git_hash=$(git rev-parse --short=8 HEAD)
 mkdir -p work/sources work/artifacts dist
 if [[ ${1:-} != --reuse-tools ]]; then
   (
@@ -37,7 +38,7 @@ for platform in x86 arm; do
     [[ -x "$stage/app/compat/$tool" ]] || { echo "Missing $arch $tool" >&2; exit 1; }
   done
   (cd "$stage" && fnpack build)
-  mv "$stage"/*.fpk "dist/fn-smr-lite-$version-$platform.fpk"
+  mv "$stage"/*.fpk "dist/fn-smr-lite-$version-$platform-$git_hash.fpk"
   rm -rf -- "$stage"
   trap - EXIT
 done
