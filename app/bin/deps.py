@@ -653,8 +653,13 @@ class Deps:
 
     def _locate(self, spec):
         """Absolute path of one tool: package copy first, then PATH."""
-        if spec.get("compat") and self.root is not None:
-            candidate = self.root / "compat" / spec["name"]
+        name = spec["name"]
+        if (spec.get("compat") and self.root is not None) or name.startswith("mkfs.") or name == "mkzonefs":
+            root = self.root or Path(__file__).resolve().parents[1]
+            directory = root / "compat"
+            if not spec.get("compat"):
+                directory /= "tools"
+            candidate = directory / name
             try:
                 if candidate.is_file() and os.access(str(candidate), os.X_OK):
                     return str(candidate)

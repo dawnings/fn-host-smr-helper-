@@ -16,3 +16,4 @@ __pycache__/
 Module.symvers
 modules.order
 .tmp_versions/
+/work/

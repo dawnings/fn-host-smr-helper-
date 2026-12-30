@@ -385,6 +385,9 @@ def normalize_mode(mode):
 
 
 def _find_tool(name):
+    bundled = Path(__file__).resolve().parents[1] / "compat" / "tools" / name
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return str(bundled)
     found = shutil.which(name)
     if found:
         return found

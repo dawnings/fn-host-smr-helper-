@@ -65,19 +65,21 @@
 
 网关新增 `GET /api/format-options`，打开格式化弹窗时读一次，逐项返回可用性、说明、性能与风险：
 
-- 每种模式探测对应的 `mkfs` 是否可执行（会查 `/usr/sbin`、`/sbin` 等 sbin 目录）：`mkfs.btrfs`、`mkzonefs`、`mkfs.xfs`。
+- 应用内置 EXT4、XFS、Btrfs、F2FS、zonefs 格式化工具与动态库。环境自检和格式化优先使用 `app/compat/tools/` 下的可执行文件，缺少时再查找系统工具。
 - **版本门槛**：XFS zoned 需要 xfsprogs ≥ 6.15（Debian bookworm 只有 6.1）；Btrfs zoned 需要 btrfs-progs ≥ 5.12。
 - 缺少工具或版本太低时该模式**置灰并写明原因**；工具本身由 `app/bin/deps.py` 负责补齐：安装/升级时自动跑一次，也可以在设置页「环境自检」里点「一键补齐依赖」手动触发，见下节。
 - `native` 只检查内核有没有 dm-zoned 模块可加载（`modinfo dm-zoned` 或 `/lib/modules/.../dm-zoned.ko*`），不看当前是否已经加载，因为拆过映射的机器上模块可能是卸下的。
 
 ### 依赖工具自动安装（`app/bin/deps.py`）
 
-上面这几种模式各自依赖一个外部工具，换台机器重装系统后原本要靠手工源码编译，现在由脚本接管。
+「环境自检」保留手动补齐依赖功能。下表列出包内工具缺失时的补齐方式，以及仍需宿主提供的环境。
 
 | 工具 | 用于 | 版本门槛 | 来源与补齐方式 |
 |---|---|---|---|
 | `dmzadm` | native | 无 | 随包发布（`app/compat/dmzadm`），只探测 |
-| `mkfs.btrfs` | btrfs-zoned | ≥ 5.12 | 系统自带（bookworm 6.2）；缺了走 apt `btrfs-progs` |
+| `mkfs.ext4` | ext4 | 无 | apt `e2fsprogs` |
+| `mkfs.f2fs` | f2fs、f2fs-zoned、fnos-f2fs | 区带模式 ≥ 1.13 | apt `f2fs-tools` |
+| `mkfs.btrfs` | btrfs、btrfs-zoned | ≥ 5.12 | 系统自带（bookworm 6.2）；缺了走 apt `btrfs-progs` |
 | `mkzonefs` | zonefs | 无（只要存在） | apt `zonefs-tools` → bookworm-backports / sid → 从 zonefs-tools 源码编译 |
 | `mkfs.xfs` | xfs-zoned、fnos-xfs | ≥ 6.15 | apt `xfsprogs` → `-t bookworm-backports` / `sid` → 从 xfsprogs 6.15.0 源码编译 |
 | `dmsetup`、`psql`、`lvs` | fnos-xfs、native | 无 | 系统基础组件，**只探测不安装** |
@@ -163,7 +165,7 @@
 
 ## 构建
 
-在仓库根目录执行打包脚本。脚本使用 fnpack 签名，输出 `dist/fn-smr-full-<版本>-x86-<Git短哈希>.fpk`。打包时自动读取当前分支 HEAD 的 Git 短哈希（至少 8 位）。
+在仓库根目录执行打包脚本。首次构建使用 Docker 的 Debian 12 容器准备 x86-64 工具、动态库和许可证。已有缓存可运行 `bash package-full.sh --reuse-tools`。脚本使用 fnpack 签名，输出 `dist/fn-smr-full-<版本>-x86-<Git短哈希>.fpk`。打包时自动读取当前分支 HEAD 的 Git 短哈希（至少 8 位）。
 
 ```bash
 bash package-full.sh
