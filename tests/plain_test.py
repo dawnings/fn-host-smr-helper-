@@ -64,6 +64,56 @@ class PlainTests(unittest.TestCase):
                 plain.initialize(self.root, self.root, serial, name, "", "xfs", serial)
         self.assertFalse(any(cmd[0].startswith("mkfs.") for cmd in self.log))
 
+    def test_mounted_filesystems(self):
+        self.disk.update(pttype="gpt", children=[
+            dict(type="part", kname="sdb1", mountpoints=["/"], fstype="ext4"),
+            dict(type="part", kname="sdb2", fstype="linux_raid_member", children=[
+                dict(type="raid1", kname="md1", mountpoints=["/vol1"], fstype="btrfs")])])
+        disk = plain.inventory()["ordinary"][0]
+        self.assertEqual(disk["pttype"], "gpt")
+        self.assertEqual(disk["fstype"], "")
+        self.assertEqual(disk["filesystems"], {"/": "ext4", "/vol1": "btrfs"})
+
+    def format_mounted(self):
+        plain.initialize(self.root, self.root, "TEST", "sdb", "", "xfs", "TEST",
+                         confirmed_mounts=["/vol2"])
+
+    def test_unmount_before_format(self):
+        part = dict(kname="sdb1", type="part", mountpoints=["/vol2"], fstype="ext4")
+        self.disk.update(pttype="gpt", children=[part])
+
+        def unmount(args, **kwargs):
+            if args[0] == "umount":
+                part["mountpoints"] = [None]
+            return self.run_fake(args, **kwargs)
+
+        with patch.object(fmt, "run", unmount):
+            self.format_mounted()
+        self.assertLess(self.log.index(["umount", "--", "/vol2"]),
+                        self.log.index(["wipefs", "--all", "--", "/dev/sdb"]))
+        self.assertIn(["mkfs.xfs", "-f", "/dev/sdb"], self.log)
+
+    def test_mounted_refusals(self):
+        self.disk.update(mountpoints=["/vol3"], pttype="gpt")
+        with self.assertRaisesRegex(ValueError, "挂载点已变化"):
+            self.format_mounted()
+        self.disk.update(mountpoints=["/vol2"])
+        self.listing.append(dict(self.disk, name="sdc", kname="sdc", serial="OTHER"))
+        with self.assertRaisesRegex(ValueError, "共用"):
+            self.format_mounted()
+        self.listing.pop()
+        self.assertFalse(any(cmd[0] == "umount" for cmd in self.log))
+        with self.assertRaisesRegex(ValueError, "仍被占用"):
+            self.format_mounted()
+        self.assertFalse(any(cmd[0] in ("wipefs", "mkfs.xfs") for cmd in self.log))
+
+    def test_btrfs_shared_uuid_without_second_mountpoint(self):
+        self.disk.update(mountpoints=["/vol2"], fstype="btrfs", uuid="shared")
+        self.listing.append(dict(self.disk, name="sdc", kname="sdc", serial="OTHER",
+                                 mountpoints=[None]))
+        for disk in plain.inventory()["ordinary"]:
+            self.assertIn("共用", disk["blocked"])
+
     def test_mapping(self):
         inv = plain.inventory()
         self.assertEqual([d["name"] for d in inv["ordinary"]], ["sdb"])
