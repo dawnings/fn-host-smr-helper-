@@ -109,6 +109,7 @@ from force_initialize import (initialize as force_initialize, inventory, remove_
                               MODE_INFO as FORMAT_MODE_INFO)
 from zoned_status import mappings, reclaim
 from ahci_abi import probe as probe_ahci
+import boot_identify
 from port_identify import identify, ports
 from repair_mapping import repair as repair_mapping, status as mapping_status
 import deps
@@ -616,6 +617,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     data = identify(self.server.root, self.server.var,
                                     self.server.sysfs, payload.get("port"))
+                boot_identify.remember(self.server.var, self.server.sysfs)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"Port identification: {error}", flush=True)
             status, data = 409, {"error": str(error)}
@@ -817,6 +819,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     data = format_mount(self.server.var, payload.get("serial"),
                                         action)
+                boot_identify.remember(self.server.var, self.server.sysfs)
                 data["ok"] = True
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError,
                 http.client.HTTPException) as error:
@@ -847,6 +850,7 @@ class Handler(BaseHTTPRequestHandler):
         status = 200
         try:
             data = automount_status(self.server.var)
+            data["boot_identify"] = boot_identify.status(self.server.var)
             try:
                 data.update(inventory())
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:

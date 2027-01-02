@@ -85,7 +85,7 @@ if [ -d "$PRESERVE" ]; then
   fi
   # volumes.json 记录裸 zoned 卷的挂载点，开机 automount 依赖它；丢了就得重新
   # 格式化才会有记录，所以必须一起留存。
-  for f in config.json native.conf volumes.json association.enabled journal modules; do
+  for f in config.json native.conf volumes.json registered-ports.json association.enabled journal modules; do
     [ -e "$PRESERVE/$f" ] && cp -a "$PRESERVE/$f" "$TRIM_PKGVAR/"
   done
   echo "已恢复上次留存的配置" >>"$LOG"
@@ -127,6 +127,9 @@ if [ "$rec_rc" -ne 0 ]; then
 else
   echo "$REC" >>"$LOG"
 fi
+python3 "$ROOT/bin/boot_identify.py" install "$ROOT" "$TRIM_PKGVAR" >>"$LOG" 2>&1 ||
+  echo "自动识别服务配置失败，请查看安装日志。" >>"$LOG"
+
 
 # 裸 zoned 卷（btrfs-zoned / zonefs / xfs-zoned）没有 dm 映射，编译好的后端
 # 只认 dm-zoned + Btrfs，重启后不会自动挂载。这个 oneshot 单元在开机后读
@@ -187,7 +190,7 @@ P=/var/lib/smr-manager/preserve
 rm -rf "$P"
 mkdir -p "$P"
 [ -d /etc/smr-manager ] && cp -a /etc/smr-manager "$P/etc-smr-manager"
-for f in config.json native.conf volumes.json association.enabled journal modules; do
+for f in config.json native.conf volumes.json registered-ports.json association.enabled journal modules; do
   [ -e "$TRIM_PKGVAR/$f" ] && cp -a "$TRIM_PKGVAR/$f" "$P/"
 done
 echo "配置快照已写入 $P" >>"$LOG"

@@ -24,7 +24,7 @@
   const TABS = ['overview', 'disks', 'settings'];
 
   const SERVICES = [
-    { id: 'identify', name: '自动识别', desc: '开机时自动识别 SMR 硬盘；已经识别过的盘会直接跳过。' },
+    { id: 'identify', name: '自动识别', desc: '开机先常规识别，再对未上线的已登记硬盘按原 SATA 端口尝试强制识别。' },
     { id: 'mapping', name: '自动映射与挂载', desc: '开机时恢复已管理硬盘的映射，并挂载外置空间。' },
     { id: 'association', name: '飞牛硬盘归属', desc: '让飞牛把已初始化的 SMR 空间归到对应存储空间，硬盘页不再显示「未使用」。开启会重启飞牛管理服务。' }
   ];
@@ -1028,10 +1028,12 @@
           '</div>' +
         '</div>';
       }
+      const runInfo = item.id === 'identify' && enabled && state.automount?.boot_identify;
       return '<div class="row">' +
         '<div class="row-info">' +
           '<div class="row-title">' + esc(item.name) + '</div>' +
           '<div class="row-desc">' + esc(item.desc) + '</div>' +
+        (runInfo ? '<div class="row-desc">' + esc(runInfo) + '</div>' : '') +
         '</div>' +
         '<div class="row-side">' +
           '<span class="badge ' + (enabled ? 'ok' : 'muted') + '">' + (enabled ? '已注册' : '未注册') + '</span>' +

@@ -6,7 +6,7 @@ PRESERVE=/var/lib/smr-manager/preserve
 rm -rf "$PRESERVE"
 mkdir -p "$PRESERVE"
 [ -d /etc/smr-manager ] && cp -a /etc/smr-manager "$PRESERVE/etc-smr-manager"
-for f in config.json native.conf volumes.json association.enabled journal modules; do
+for f in config.json native.conf volumes.json registered-ports.json association.enabled journal modules; do
   [ -e "$TRIM_PKGVAR/$f" ] && cp -a "$TRIM_PKGVAR/$f" "$PRESERVE/"
 done
 echo "配置已留存到 $PRESERVE" >&2

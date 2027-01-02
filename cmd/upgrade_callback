@@ -56,6 +56,18 @@ set +e
 CHECK_OUT=$(python3 "$ROOT/bin/parser_inject.py" --check-allowlist 2>&1)
 [ -n "$CHECK_OUT" ] && echo "$CHECK_OUT" >>"$LOG"
 set -e
+# 恢复上一次卸载/升级前留存的配置（install-local 会先卸载）。
+PRESERVE=/var/lib/smr-manager/preserve
+if [ -d "$PRESERVE" ]; then
+  if [ -d "$PRESERVE/etc-smr-manager" ]; then
+    mkdir -p /etc/smr-manager
+    cp -a "$PRESERVE/etc-smr-manager/." /etc/smr-manager/
+  fi
+  for f in config.json native.conf volumes.json registered-ports.json association.enabled journal modules; do
+    [ ! -e "$TRIM_PKGVAR/$f" ] && [ -e "$PRESERVE/$f" ] && cp -a "$PRESERVE/$f" "$TRIM_PKGVAR/"
+  done
+  echo "已恢复上次留存的配置" >>"$LOG"
+fi
 # 安装/升级后按配置同步 service：重建或移除单元，不启动、不清盘。
 set +e
 REC=$("$BIN" --root "$ROOT" --var "${TRIM_PKGVAR:?缺少 TRIM_PKGVAR}" --task reconcile-services 2>&1)
@@ -66,19 +78,10 @@ if [ "$rec_rc" -ne 0 ]; then
 else
   echo "$REC" >>"$LOG"
 fi
+python3 "$ROOT/bin/boot_identify.py" install "$ROOT" "$TRIM_PKGVAR" >>"$LOG" 2>&1 ||
+  echo "自动识别服务配置失败，请查看安装日志。" >>"$LOG"
 
-# 恢复上一次卸载/升级前留存的配置（install-local 会先卸载）。
-PRESERVE=/var/lib/smr-manager/preserve
-if [ -d "$PRESERVE" ]; then
-  if [ -d "$PRESERVE/etc-smr-manager" ]; then
-    mkdir -p /etc/smr-manager
-    cp -a "$PRESERVE/etc-smr-manager/." /etc/smr-manager/
-  fi
-  for f in config.json native.conf volumes.json association.enabled journal modules; do
-    [ -e "$PRESERVE/$f" ] && cp -a "$PRESERVE/$f" "$TRIM_PKGVAR/"
-  done
-  echo "已恢复上次留存的配置" >>"$LOG"
-fi
+
 # 存储空间盘信息解析器：在目标机现场编译后注入；失败只告警，不影响升级。
 set +e
 PARSER_OUT=$(python3 "$ROOT/bin/parser_inject.py" --apply --root "$ROOT" 2>&1)
@@ -108,7 +111,7 @@ P=/var/lib/smr-manager/preserve
 rm -rf "$P"
 mkdir -p "$P"
 [ -d /etc/smr-manager ] && cp -a /etc/smr-manager "$P/etc-smr-manager"
-for f in config.json native.conf volumes.json association.enabled journal modules; do
+for f in config.json native.conf volumes.json registered-ports.json association.enabled journal modules; do
   [ -e "$TRIM_PKGVAR/$f" ] && cp -a "$TRIM_PKGVAR/$f" "$P/"
 done
 echo "配置快照已写入 $P" >>"$LOG"
