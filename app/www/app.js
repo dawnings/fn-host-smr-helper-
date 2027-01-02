@@ -2325,6 +2325,11 @@
     try {
       const data = await apiFetch('api/port-identify', { cache: 'no-store' });
       const ports = Array.isArray(data && data.ports) ? data.ports : [];
+      const abi = data && data.abi;
+      const diagnostic = abi ? abi.message : '';
+      const hint = $('#port-abi');
+      if (hint) hint.textContent = diagnostic;
+      select.disabled = !!abi && !abi.ok;
       select.replaceChildren(new Option('请选择端口', ''));
       ports.forEach(port => {
         const label = [port.controller, port.ata || port.id].filter(Boolean).join(' · ') + (port.occupied ? '（已有设备）' : '');
@@ -2335,7 +2340,7 @@
       submit.disabled = true;
       endBusy();
       if (!ports.length) {
-        setNotice('没有找到可用的 SATA 端口。', 'bad');
+        setNotice('没有找到可用的 SATA 端口。' + diagnostic, 'bad');
         return;
       }
       const dialog = $('#port-dialog');

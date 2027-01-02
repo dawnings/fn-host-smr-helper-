@@ -257,6 +257,7 @@
     <div class="dialog-head"><h2>按端口强制识别</h2><button type="button" class="icon-btn" data-close="port-dialog" aria-label="关闭">×</button></div>
     <div class="dialog-body">
       <p class="hint">会对选中端口做一次复位，尝试捕获新的 ZAC 签名。请确认目标盘接在该端口。</p>
+      <p id="port-abi" class="hint" style="user-select:text;overflow-wrap:anywhere"></p>
       <label class="field">SATA 端口<select id="port-select" required></select></label>
       <div class="dialog-actions"><button type="button" class="btn" data-close="port-dialog">取消</button><button type="submit" class="btn primary" id="port-submit" disabled>开始识别</button></div>
     </div>

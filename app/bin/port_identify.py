@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import time
 
+from ahci_abi import probe
+
 
 PCI = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
@@ -112,11 +114,9 @@ def identify(root, var, sysfs, port_id):
         now = time.time()
         _guard(_load_state(attempts), port["controller"], now)
 
-        backend = [str(root / "bin/smr-manager"), "--root", str(root), "--var", str(var)]
-        abi = json.loads(subprocess.check_output(backend + ["--check-kprobe-abi"], timeout=10))
-        fis = abi.get("fis", {})
-        if not abi.get("ok") or not fis.get("ok") or fis.get("source") != "libahci":
-            raise ValueError("当前内核的 AHCI 探针校验未通过。")
+        fis = probe(root, var, sysfs)
+        if not fis["ok"]:
+            raise ValueError(fis["message"])
 
         def matches(module):
             vermagic = subprocess.run(["modinfo", "-F", "vermagic", str(module)],

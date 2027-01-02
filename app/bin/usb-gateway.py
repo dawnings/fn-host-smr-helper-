@@ -108,6 +108,7 @@ from force_initialize import (initialize as force_initialize, inventory, remove_
                               remount_volume,
                               MODE_INFO as FORMAT_MODE_INFO)
 from zoned_status import mappings, reclaim
+from ahci_abi import probe as probe_ahci
 from port_identify import identify, ports
 from repair_mapping import repair as repair_mapping, status as mapping_status
 import deps
@@ -572,7 +573,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path in REGISTRY_ROUTES:
                     data = {"records": rebuild(self.server.var, root=self.server.root)}
                 else:
-                    data = {"ports": ports(self.server.sysfs)}
+                    data = {"ports": ports(self.server.sysfs),
+                            "abi": probe_ahci(self.server.root, self.server.var, self.server.sysfs)}
             else:
                 supplied = self.headers.get("X-CSRF-Token", "")
                 if not hmac.compare_digest(token.encode(), supplied.encode()):
